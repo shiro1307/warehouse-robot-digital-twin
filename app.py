@@ -3,7 +3,7 @@ RoboWarehouse Studio & Game - Desktop Application Launcher.
 
 Launch by running:
     python app.py
-or double-clicking 'start_app.bat' in Windows.
+or double-clicking 'Launch RoboWarehouse Studio.bat' in Windows.
 """
 
 import sys

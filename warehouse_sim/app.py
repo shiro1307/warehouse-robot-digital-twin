@@ -35,6 +35,7 @@ import math
 import queue
 import subprocess
 import threading
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import mujoco
@@ -666,7 +667,11 @@ class RoboWarehouseApp:
 
     def __init__(self, root: tk.Tk, layout_file: str = DEFAULT_LAYOUT_FILE):
         self.root = root
-        self.root.title("RoboWarehouse Studio - Workcell Simulator")
+        self.root.title("RoboWarehouse Studio")
+        if sys.platform == "win32":
+            icon = Path(__file__).with_name("assets") / "robowarehouse.ico"
+            if icon.is_file():
+                self.root.iconbitmap(default=str(icon))
         self.root.geometry("1360x840")
         self.root.minsize(1080, 680)
 

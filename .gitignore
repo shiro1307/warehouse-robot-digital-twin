@@ -11,6 +11,7 @@ dist/
 # OS
 .DS_Store
 Thumbs.db
+/RoboWarehouse Studio.lnk
 
 # Logs & temp
 *.log
