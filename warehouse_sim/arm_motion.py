@@ -37,6 +37,7 @@ class ArmMotionPlanner:
         self.arm_geoms = {i for i, body in enumerate(model.geom_bodyid) if body in arm_bodies}
         self.payload = None
         self.jacp = np.zeros((3, model.nv))
+        self.jacr = np.zeros_like(self.jacp)
         self.position_damping = 0.0001 * np.eye(3)
         self.shoulder = sum(model.body(f"panda_link{i}").pos for i in (0, 1, 2))
         upper = model.body("panda_link4").pos
@@ -181,6 +182,14 @@ class ArmMotionPlanner:
                 break
             q = next_q
         return None
+
+    def steer_tool(self, live, velocity, orientation_weight):
+        """Resolve a small Cartesian move without committing to an IK branch."""
+        mujoco.mj_jacSite(self.model, live, self.jacp, self.jacr, self.site)
+        position = self.jacp[:, self.dofs]
+        rotation = self.jacr[:, self.dofs]
+        regularizer = orientation_weight**2 * (rotation.T @ rotation) + 0.0004 * np.eye(len(self.dofs))
+        return np.linalg.solve(position.T @ position + regularizer, position.T @ velocity)
 
     def pose_solutions(self, position, rotation, reference):
         """Fit tool tilt and roll in the plane allowed by the five-axis arm."""

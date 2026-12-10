@@ -55,8 +55,9 @@ This launches the unified desktop studio:
 - **Tab 1: Fulfillment Dispatch**: Pick customer order boxes, dispatch to conveyor, track orders, combos, and motion quality metrics.
 - **Tab 2: Workcell Layout Studio** · Reposition the robot, conveyor, and storage racks with 2D drag-and-drop or sliders.
 - **Tab 3: Tools & Objects** · Fit a gripper, edit shelf shapes, or move an object to the top, middle, bottom, or floor below its rack. Select the object, choose a **Position**, and click **Apply position**. The position appears in the running simulation and is saved to the workcell layout.
-- **Tab 4: Hardware** · Export simulation trajectories or launch a seven-axis Franka trajectory.
-- **Tab 5: Arm & Telemetry** · View joint angles and control manual grasps.
+- **Tab 4: Manual Control** · Click **Control manually**, then click the gripper view and move the mouse to aim. Left-click or press **G** to grab or release. Hold **W/S** to move forward or back, **A/D** to move left or right, and **Shift/Ctrl** to move up or down. Press **Esc** to free the cursor. **End controlling** returns a held item to its pickup position and sends the arm to Ready.
+- **Tab 5: Hardware** · Export simulation trajectories or launch a seven-axis Franka trajectory.
+- **Tab 6: Arm & Telemetry** · View joint angles and control manual grasps.
 
 The 48 mm vacuum cup builds a finite pressure difference when its flexible rim seals against a smooth sphere, a flat face, or a cylinder end. The 44 mm magnetic head attracts iron blocks and steel pucks across a short air gap. Venting the cup or switching off the magnet lets gravity release the item. In Ready the upper arm stands vertically and the gripper points straight down. The arm clears the rack before turning and lowers each item close to the paused conveyor. The belt starts gradually and slows each item as it approaches the item ahead or the end of the belt.
 

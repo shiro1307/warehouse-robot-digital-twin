@@ -77,10 +77,10 @@
       "spawn_position": [
         0.44,
         -0.42,
-        0.576
+        0.443
       ],
       "category": 2,
-      "shape": "iron_block"
+      "shape": "carton"
     },
     {
       "sku": "AUTO-404",

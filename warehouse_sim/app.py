@@ -46,7 +46,7 @@ from tkinter import ttk, messagebox
 
 from warehouse_sim.arm_motion import MotionBlocked
 from warehouse_sim.grippers import DEFAULT_GRIPPER, GRIPPERS
-from warehouse_sim.mujoco_env import ARM_JOINT_NAMES, ARM_STANCES, DEFAULT_ARM_STANCE, MuJoCoWarehouseEnv
+from warehouse_sim.mujoco_env import ARM_JOINT_NAMES, ARM_STANCES, DEFAULT_ARM_STANCE, GRIPPER_CAMERA, MuJoCoWarehouseEnv
 from warehouse_sim.layout_manager import ARM_MODEL, DEFAULT_LAYOUT_FILE, GROUND_BOX_HEIGHT, ITEM_SHAPES, LayoutManager
 
 
@@ -87,6 +87,14 @@ class SimEngine:
         self.running = False
         self.thread: Optional[threading.Thread] = None
         self.is_busy = False
+        self.manual_state = "idle"
+        self.manual_direction = (0, 0, 0)
+        self._manual_aim = np.zeros(2)
+        self._manual_aim_lock = threading.Lock()
+        self._reset_manual_motion = threading.Event()
+        self._manual_tick_time = None
+        self.manual_end_requested = threading.Event()
+        self.manual_move_error = None
         self.current_layout_file = DEFAULT_LAYOUT_FILE
         self.last_render_time = 0.0
         self.last_telemetry_time = 0.0
@@ -111,6 +119,24 @@ class SimEngine:
         """Send a thread-safe command to the simulation engine."""
         target_queue = self.camera_queue if cmd in self.CAMERA_COMMANDS else self.cmd_queue
         target_queue.put((cmd, data))
+
+    def end_manual_control(self):
+        self.stop_manual_input()
+        self.manual_end_requested.set()
+
+    def stop_manual_input(self):
+        self.manual_direction = (0, 0, 0)
+        self.clear_manual_aim()
+        self._reset_manual_motion.set()
+
+    def aim_manually(self, dx, dy):
+        with self._manual_aim_lock:
+            self._manual_aim += np.array([dx, dy]) * 0.0026
+            np.clip(self._manual_aim, -0.12, 0.12, out=self._manual_aim)
+
+    def clear_manual_aim(self):
+        with self._manual_aim_lock:
+            self._manual_aim.fill(0.0)
 
     def set_viewport_size(self, width, height):
         # Keep only the newest size while the sash or window is in motion.
@@ -267,11 +293,22 @@ class SimEngine:
     def _capture_frame(self, env, renderer, cam, opt):
         if renderer is None:
             return None
-        renderer.update_scene(env.data, camera=cam, scene_option=opt)
+        camera = GRIPPER_CAMERA if self.manual_state != "idle" else cam
+        renderer.update_scene(env.data, camera=camera, scene_option=opt)
         pixels = renderer.render()
         if not pixels.any():
             raise RuntimeError("MuJoCo returned an empty 3D frame")
         height, width = pixels.shape[:2]
+        if self.manual_state == "active" and min(height, width) >= 26:
+            x, y = width // 2, height // 2
+            color = (90, 238, 177) if env.get_gripped_sku() is not None else (242, 246, 250)
+            outline = (16, 24, 32)
+            for start, end in ((-11, -4), (5, 12)):
+                pixels[y - 1:y + 2, x + start - 1:x + end + 1] = outline
+                pixels[y + start - 1:y + end + 1, x - 1:x + 2] = outline
+                pixels[y, x + start:x + end] = color
+                pixels[y + start:y + end, x] = color
+            pixels[y, x] = color
         header = f"P6 {width} {height} 255\n".encode("ascii")
         return header + pixels.tobytes()
 
@@ -316,7 +353,10 @@ class SimEngine:
             self._init_env()
             self.ui_queue.put(("SIM_READY", self._get_env_snapshot()))
             while self.running:
-                while self.running:
+                if self.manual_end_requested.is_set():
+                    self.manual_end_requested.clear()
+                    self._finish_manual_control()
+                while self.running and not self.manual_end_requested.is_set():
                     try:
                         cmd, data = self.cmd_queue.get_nowait()
                     except queue.Empty:
@@ -325,13 +365,18 @@ class SimEngine:
 
                 if not self.running:
                     break
+                if self.manual_end_requested.is_set():
+                    continue
 
                 viewer = self.env.viewer
                 if viewer is not None and not viewer.is_running():
                     self._handle_command("TOGGLE_VIEW_MODE", None)
                     if not self.render_embedded:
                         self.env.close()
-                self.env.step_simulation(1)
+                if self.manual_state == "active":
+                    self._step_manual_control()
+                else:
+                    self.env.step_simulation(1)
                 time.sleep(0.006)
         except Exception as exc:
             self.running = False
@@ -343,7 +388,12 @@ class SimEngine:
 
     def _handle_command(self, cmd: str, data):
         """Execute action requested by the UI."""
-        if cmd == "PICK_BOX":
+        if cmd == "START_MANUAL":
+            self._start_manual_control()
+        elif self.manual_state != "idle":
+            if cmd == "MANUAL_GRIP" and self.manual_state == "active":
+                self._toggle_manual_grip()
+        elif cmd == "PICK_BOX":
             box_id = data
             self.is_busy = True
             self.ui_queue.put(("ACTION_START", f"Picking box {box_id}..."))
@@ -469,6 +519,89 @@ class SimEngine:
             elif self.env.viewer is not None:
                 with self.env.viewer.lock():
                     self._position_camera(self.env.viewer.cam, pose)
+
+    def _start_manual_control(self):
+        if self.manual_state not in ("idle", "paused"):
+            return
+        if not self.render_embedded:
+            self._handle_command("TOGGLE_VIEW_MODE", None)
+            if not self.render_embedded:
+                self.ui_queue.put(("MANUAL_STATE", ("idle", "Could not open the gripper camera.", None)))
+                return
+        if self.env.get_gripped_sku() is None:
+            self.env.set_gripper_open(True)
+        self.env.manual_velocity.fill(0.0)
+        self._manual_tick_time = None
+        self.manual_state = "active"
+        self.manual_move_error = None
+        self.ui_queue.put(("MANUAL_STATE", ("active", "Click the gripper view to aim with the mouse.", None)))
+        self._render_frame()
+
+    def _step_manual_control(self):
+        now = time.monotonic()
+        dt = self.env.model.opt.timestep
+        elapsed = now - self._manual_tick_time if self._manual_tick_time is not None else 0.006
+        interval = min(max(dt, elapsed), 0.024)
+        steps = max(1, int(interval / dt))
+        self._manual_tick_time = now - (interval - steps * dt)
+        if self._reset_manual_motion.is_set():
+            self._reset_manual_motion.clear()
+            self.env.manual_velocity.fill(0.0)
+        direction = self.manual_direction
+        with self._manual_aim_lock:
+            turn_limit = (1.4 if self.env.get_gripped_sku() is not None else 2.6) * steps * dt
+            aim = np.clip(self._manual_aim, -turn_limit, turn_limit)
+            self._manual_aim -= aim
+        try:
+            self.env.step_manual_control(direction, aim, steps=steps)
+            if (any(direction) or any(aim)) and self.manual_move_error is not None:
+                self.manual_move_error = None
+                self.ui_queue.put(("MANUAL_STATUS", "Manual control active"))
+        except MotionBlocked as error:
+            message = str(error)
+            if self.manual_move_error != message:
+                self.manual_move_error = message
+                self.ui_queue.put(("MANUAL_STATUS", message))
+            self.env.step_simulation(steps)
+
+    def _toggle_manual_grip(self):
+        self.env.manual_velocity.fill(0.0)
+        self._manual_tick_time = None
+        self.is_busy = True
+        try:
+            if self.env.get_gripped_sku() is not None:
+                sku = self.env.set_gripper_open(True)
+                message = f"Released {sku}"
+            else:
+                self.ui_queue.put(("MANUAL_STATUS", "Aligning the gripper…"))
+                sku = self.env.grab_manually(cancelled=self.manual_end_requested.is_set)
+                if sku is None and not self.manual_end_requested.is_set():
+                    self.env.set_gripper_open(True)
+                message = f"Holding {sku}" if sku else "No grasp. Aim at an exposed part of the item and move closer."
+        except MotionBlocked as error:
+            message = str(error)
+        finally:
+            self.is_busy = False
+        self.manual_move_error = None
+        self.ui_queue.put(("MANUAL_STATUS", message))
+
+    def _finish_manual_control(self):
+        if self.manual_state == "idle":
+            return
+        self.manual_state = "returning"
+        self.is_busy = True
+        try:
+            sku = self.env.return_from_manual_control()
+            message = f"Returned {sku} to its pickup position. Arm is Ready." if sku else "Arm returned to Ready."
+            self.manual_state = "idle"
+        except MotionBlocked as error:
+            self.manual_state = "paused"
+            message = f"{error} Manual motion paused. Resume to reposition the arm."
+        finally:
+            self.is_busy = False
+        self.ui_queue.put(("MANUAL_STATE", (self.manual_state, message, self._get_env_snapshot())))
+        self._send_telemetry()
+        self._render_frame()
 
     def _run_arm_command(self, command, data):
         self.is_busy = True
@@ -704,6 +837,10 @@ class RoboWarehouseApp:
         self._fps_last_time = time.monotonic()
         self._sim_ready = False
         self._sim_busy = False
+        self._manual_state = "idle"
+        self._manual_keys = set()
+        self._manual_key_releases = {}
+        self._manual_pointer_captured = False
         self._arm_stance = DEFAULT_ARM_STANCE
         self._gripper_type = DEFAULT_GRIPPER
 
@@ -714,6 +851,10 @@ class RoboWarehouseApp:
         # Setup Styles & UI Layout
         self._setup_theme()
         self._build_ui()
+        self.root.bind("<KeyPress>", self._on_manual_key_press, add="+")
+        self.root.bind("<KeyRelease>", self._on_manual_key_release, add="+")
+        self.root.bind("<FocusOut>", self._clear_manual_keys, add="+")
+        self.notebook.bind("<<NotebookTabChanged>>", self._clear_manual_input, add="+")
 
         # Start background simulation engine
         self.sim.start(self.layout_file)
@@ -903,18 +1044,21 @@ class RoboWarehouseApp:
         self.tab_game = tk.Frame(self.notebook, bg=self.colors["bg"])
         self.tab_builder = tk.Frame(self.notebook, bg=self.colors["bg"])
         self.tab_objects = tk.Frame(self.notebook, bg=self.colors["bg"])
+        self.tab_manual = tk.Frame(self.notebook, bg=self.colors["bg"])
         self.tab_hardware = tk.Frame(self.notebook, bg=self.colors["bg"])
         self.tab_telemetry = tk.Frame(self.notebook, bg=self.colors["bg"])
 
         self.notebook.add(self.tab_game, text="Dispatch")
         self.notebook.add(self.tab_builder, text="Workcell Layout Studio")
         self.notebook.add(self.tab_objects, text="Tools & Objects")
+        self.notebook.add(self.tab_manual, text="Manual Control")
         self.notebook.add(self.tab_hardware, text="Hardware")
         self.notebook.add(self.tab_telemetry, text="Arm & Telemetry")
 
         self._build_game_tab()
         self._build_builder_tab()
         self._build_objects_tab()
+        self._build_manual_tab()
         self._build_hardware_tab()
         self._build_telemetry_tab()
 
@@ -939,6 +1083,9 @@ class RoboWarehouseApp:
 
     def _on_estop(self):
         """Emergency stop: halts robot immediately and commands safe home pose."""
+        if self._manual_state != "idle":
+            self._on_end_manual_control()
+            return
         self._log_event("EMERGENCY STOP TRIGGERED: Halting motion and restoring safe home posture.")
         self.sim.send_command("RESET_SCENE")
         self.lbl_busy.config(text="[E-STOP RESET]", fg=self.colors["red"])
@@ -949,21 +1096,21 @@ class RoboWarehouseApp:
         vp_head = tk.Frame(parent, bg=self.colors["card"], padx=12, pady=8)
         vp_head.pack(fill=tk.X)
 
-        vp_title = tk.Label(vp_head, text="3D workcell",
-                            font=("Segoe UI", 12, "bold"), bg=self.colors["card"], fg=self.colors["text"])
-        vp_title.pack(side=tk.LEFT)
+        self.vp_title = tk.Label(vp_head, text="3D workcell",
+                                 font=("Segoe UI", 12, "bold"), bg=self.colors["card"], fg=self.colors["text"])
+        self.vp_title.pack(side=tk.LEFT)
 
         self.lbl_fps = tk.Label(vp_head, text="Starting MuJoCo", font=("Segoe UI", 8, "bold"),
                                 bg=self.colors["sidebar"], fg=self.colors["text_muted"], padx=8, pady=2)
         self.lbl_fps.pack(side=tk.RIGHT)
 
-        cam_bar = tk.Frame(parent, bg=self.colors["card"], padx=10)
-        cam_bar.pack(fill=tk.X, pady=(0, 4))
+        self.cam_bar = tk.Frame(parent, bg=self.colors["card"], padx=10)
+        self.cam_bar.pack(fill=tk.X, pady=(0, 4))
 
         self.cam_preset_btns = {}
         for label, preset in [("Workcell", "isometric"), ("Arm", "arm"), ("Top", "top_down"),
                               ("Front", "front"), ("Conveyor", "conveyor")]:
-            btn = tk.Button(cam_bar, text=label, font=("Segoe UI", 8, "bold"),
+            btn = tk.Button(self.cam_bar, text=label, font=("Segoe UI", 8, "bold"),
                             bg=self.colors["sidebar"], fg=self.colors["text_muted"],
                             activebackground=self.colors["accent"], activeforeground="#ffffff",
                             relief=tk.FLAT, padx=7, pady=2, cursor="hand2",
@@ -992,7 +1139,7 @@ class RoboWarehouseApp:
             pady=0,
         )
         self.viewport_label.pack(fill=tk.BOTH, expand=True)
-        self.viewport_label.bind("<Configure>", lambda event: self.sim.set_viewport_size(event.width, event.height))
+        self.viewport_label.bind("<Configure>", self._on_vp_resize)
 
         # Mouse Bindings for Camera Controls on 3D Viewport
         self.viewport_label.bind("<Button-1>", self._on_vp_press)
@@ -1001,9 +1148,10 @@ class RoboWarehouseApp:
         self.viewport_label.bind("<ButtonRelease-3>", self._on_vp_release)
         self.viewport_label.bind("<B1-Motion>", self._on_vp_motion)
         self.viewport_label.bind("<B3-Motion>", self._on_vp_motion)
-        self.viewport_label.bind("<Motion>", lambda _event: self._end_vp_drag())
+        self.viewport_label.bind("<Motion>", self._on_vp_hover)
         self.viewport_label.bind("<MouseWheel>", self._on_vp_zoom)
-        self.viewport_label.bind("<Unmap>", lambda _event: self._end_vp_drag())
+        self.viewport_label.bind("<FocusOut>", self._clear_manual_input)
+        self.viewport_label.bind("<Unmap>", self._on_vp_unmap)
 
     def _build_arm_controls(self, parent):
         panel = tk.Frame(parent, bg=self.colors["sidebar"], padx=10, pady=8,
@@ -1055,8 +1203,11 @@ class RoboWarehouseApp:
             self.sim.send_command(command, data)
 
     def _set_sim_busy(self, busy):
+        busy = busy or self._manual_state != "idle"
         self._sim_busy = busy
-        self.lbl_busy.config(text="Moving or applying…" if busy else "Idle",
+        manual_status = {"starting": "Opening gripper camera", "active": "Manual control",
+                         "returning": "Returning to Ready", "paused": "Manual control paused"}
+        self.lbl_busy.config(text=manual_status.get(self._manual_state, "Moving or applying…" if busy else "Idle"),
                              fg=self.colors["amber"] if busy else self.colors["green"])
         state = tk.NORMAL if self._sim_ready and not busy else tk.DISABLED
         for button in (*self.stance_buttons.values(), *self.gripper_buttons):
@@ -1069,6 +1220,9 @@ class RoboWarehouseApp:
             self.gripper_picker.set(GRIPPERS[self._gripper_type].label)
         self._update_shape_controls()
         self.btn_apply_layout.config(state=state)
+        self.btn_start_manual.config(state=tk.NORMAL if self._sim_ready and (
+            not busy or self._manual_state == "paused") else tk.DISABLED)
+        self.btn_end_manual.config(state=tk.NORMAL if self._manual_state in ("active", "paused") else tk.DISABLED)
         self._update_arm_state()
 
     def _update_arm_state(self):
@@ -1083,6 +1237,8 @@ class RoboWarehouseApp:
 
     def _set_active_camera(self, preset: str):
         """Set camera preset and highlight active button."""
+        if self._manual_state != "idle":
+            return
         self.sim.send_command("SET_CAMERA", preset)
         for p, btn in getattr(self, "cam_preset_btns", {}).items():
             if p == preset:
@@ -1091,7 +1247,18 @@ class RoboWarehouseApp:
                 btn.config(bg=self.colors["sidebar"], fg=self.colors["text_muted"])
 
     def _on_vp_press(self, event):
-        if self._embedded_view and self._vp_drag is None:
+        if self._manual_state == "active" and self.notebook.select() == str(self.tab_manual) and event.num == 1:
+            if self._manual_pointer_captured:
+                self.sim.clear_manual_aim()
+                self.sim.send_command("MANUAL_GRIP")
+            else:
+                self.viewport_label.focus_set()
+                self._manual_pointer_captured = True
+                self.viewport_label.config(cursor="none")
+                self._center_manual_pointer()
+                self.lbl_status.config(text="Mouse aim active. Left-click to grab or release, Esc for the pointer.")
+            return "break"
+        if self._manual_state == "idle" and self._embedded_view and self._vp_drag is None:
             self._vp_drag = (event.num, event.x_root, event.y_root)
             self.viewport_label.config(cursor="fleur")
 
@@ -1100,6 +1267,14 @@ class RoboWarehouseApp:
             self._end_vp_drag()
 
     def _on_vp_motion(self, event):
+        if self._manual_pointer_captured:
+            x = self.viewport_label.winfo_width() // 2
+            y = self.viewport_label.winfo_height() // 2
+            dx, dy = event.x - x, event.y - y
+            if dx or dy:
+                self.sim.aim_manually(dx, dy)
+                self._center_manual_pointer()
+            return "break"
         if self._vp_drag is None:
             return
 
@@ -1113,8 +1288,27 @@ class RoboWarehouseApp:
         else:
             self.sim.send_command("PAN_CAM", (-dx * 0.003, dy * 0.003))
 
+    def _on_vp_hover(self, event):
+        if self._manual_pointer_captured:
+            return self._on_vp_motion(event)
+        self._end_vp_drag()
+
+    def _on_vp_resize(self, event):
+        self.sim.set_viewport_size(event.width, event.height)
+        if self._manual_pointer_captured:
+            self._center_manual_pointer()
+
+    def _on_vp_unmap(self, event):
+        self._clear_manual_input(event)
+        self._end_vp_drag()
+
+    def _center_manual_pointer(self):
+        self.viewport_label.event_generate("<Motion>", warp=True, when="tail",
+                                           x=self.viewport_label.winfo_width() // 2,
+                                           y=self.viewport_label.winfo_height() // 2)
+
     def _on_vp_zoom(self, event):
-        if self._embedded_view:
+        if self._manual_state == "idle" and self._embedded_view:
             d_dist = -0.15 if event.delta > 0 else 0.15
             self.sim.send_command("ZOOM_CAM", d_dist)
 
@@ -1125,7 +1319,8 @@ class RoboWarehouseApp:
 
     def _toggle_view_mode(self):
         """Toggle between unified embedded 3D viewport and floating native GLFW window."""
-        self.sim.send_command("TOGGLE_VIEW_MODE")
+        if self._manual_state == "idle":
+            self.sim.send_command("TOGGLE_VIEW_MODE")
 
     def _on_view_mode_changed(self, is_embedded: bool):
         """Update UI styling when switching between embedded and pop-out view modes."""
@@ -1144,6 +1339,114 @@ class RoboWarehouseApp:
                 image="",
                 text="MuJoCo is open in a separate window."
             )
+
+    def _build_manual_tab(self):
+        panel = tk.Frame(self.tab_manual, bg=self.colors["card"], padx=16, pady=14,
+                         highlightbackground=self.colors["card_border"], highlightthickness=1)
+        panel.pack(fill=tk.X, padx=10, pady=10)
+        keys = (("Mouse", "Click the view, then move to aim"), ("Left-click / G", "Grab / release"),
+                ("W / S", "Forward / back"), ("A / D", "Left / right"),
+                ("Shift / Ctrl", "Up / down"), ("Esc", "Release the mouse"))
+        for row, (key, action) in enumerate(keys):
+            tk.Label(panel, text=key, font=("Consolas", 10, "bold"), bg=self.colors["sidebar"],
+                     fg=self.colors["accent_light"], padx=8, pady=4).grid(row=row, column=0, sticky="ew", pady=2)
+            tk.Label(panel, text=action, font=("Segoe UI", 9), bg=self.colors["card"],
+                     fg=self.colors["text"], anchor="w").grid(row=row, column=1, sticky="w", padx=(10, 0))
+
+        actions = tk.Frame(panel, bg=self.colors["card"])
+        actions.grid(row=len(keys), column=0, columnspan=2, sticky="w", pady=(14, 0))
+        self.btn_start_manual = tk.Button(
+            actions, text="Control manually", command=self._on_start_manual_control, state=tk.DISABLED,
+            font=("Segoe UI", 9, "bold"), bg=self.colors["accent"], fg="#ffffff", relief=tk.FLAT, padx=10, pady=6,
+        )
+        self.btn_start_manual.pack(side=tk.LEFT, padx=(0, 6))
+        self.btn_end_manual = tk.Button(
+            actions, text="End controlling", command=self._on_end_manual_control, state=tk.DISABLED,
+            font=("Segoe UI", 9, "bold"), bg=self.colors["red_bg"], fg=self.colors["red"], relief=tk.FLAT, padx=10, pady=6,
+        )
+        self.btn_end_manual.pack(side=tk.LEFT)
+
+    def _on_start_manual_control(self):
+        if not self._sim_ready or (self._sim_busy and self._manual_state != "paused"):
+            return
+        self._set_manual_state("starting")
+        self.sim.send_command("START_MANUAL")
+
+    def _on_end_manual_control(self):
+        if self._manual_state in ("active", "paused"):
+            self._set_manual_state("returning")
+            self.lbl_status.config(text="Returning any held item and moving to Ready…")
+            self.sim.end_manual_control()
+
+    def _set_manual_state(self, state):
+        self._clear_manual_input()
+        self._end_vp_drag()
+        self._manual_state = state
+        if state == "idle":
+            self.cam_bar.pack(fill=tk.X, pady=(0, 4), before=self.viewport_container)
+            self.vp_title.config(text="3D workcell")
+            self.btn_view_mode.config(state=tk.NORMAL)
+        else:
+            self.cam_bar.pack_forget()
+            self.vp_title.config(text="Gripper camera")
+            self.btn_view_mode.config(state=tk.DISABLED)
+        if state == "active" and self.notebook.select() == str(self.tab_manual):
+            self.viewport_label.focus_set()
+        self._set_sim_busy(False)
+
+    def _on_manual_key_press(self, event):
+        key = event.keysym.lower()
+        if key == "escape" and self._manual_pointer_captured:
+            self._clear_manual_input()
+            self.lbl_status.config(text="Mouse released. Click the gripper view to aim again.")
+            return "break"
+        if (self._manual_state != "active" or self.notebook.select() != str(self.tab_manual)
+                or key not in {"w", "s", "a", "d", "shift_l", "shift_r", "control_l", "control_r", "g"}):
+            return
+        release = self._manual_key_releases.pop(key, None)
+        if release is not None:
+            self.root.after_cancel(release)
+        if key not in self._manual_keys:
+            self._manual_keys.add(key)
+            if key == "g":
+                self.sim.send_command("MANUAL_GRIP")
+            else:
+                self._send_manual_direction()
+        return "break"
+
+    def _on_manual_key_release(self, event):
+        key = event.keysym.lower()
+        if key in self._manual_keys and key not in self._manual_key_releases:
+            # Tk auto-repeat can produce a release immediately followed by a press.
+            self._manual_key_releases[key] = self.root.after_idle(self._release_manual_key, key)
+            return "break"
+
+    def _release_manual_key(self, key):
+        self._manual_key_releases.pop(key, None)
+        self._manual_keys.discard(key)
+        self._send_manual_direction()
+
+    def _send_manual_direction(self):
+        keys = self._manual_keys
+        self.sim.manual_direction = (
+            ("w" in keys) - ("s" in keys),
+            ("d" in keys) - ("a" in keys),
+            bool(keys & {"shift_l", "shift_r"}) - bool(keys & {"control_l", "control_r"}),
+        )
+
+    def _clear_manual_keys(self, _event=None):
+        self.sim.manual_direction = (0, 0, 0)
+        self._manual_keys.clear()
+        for release in self._manual_key_releases.values():
+            self.root.after_cancel(release)
+        self._manual_key_releases.clear()
+
+    def _clear_manual_input(self, event=None):
+        self._clear_manual_keys(event)
+        self.sim.stop_manual_input()
+        if self._manual_pointer_captured:
+            self._manual_pointer_captured = False
+            self.viewport_label.config(cursor="arrow")
 
     # -----------------------------------------------------------------------
     # TAB 1: Warehouse Game & Dispatch Catalog
@@ -2413,6 +2716,8 @@ class RoboWarehouseApp:
 
     def _on_fulfill_all(self):
         """User clicked 'Fulfill All Orders'."""
+        if self._manual_state != "idle":
+            return
         self._log_event("Starting automated fulfillment sequence for all orders...")
         self.sim.send_command("DISPATCH_ALL")
 
@@ -2427,6 +2732,8 @@ class RoboWarehouseApp:
 
     def _on_restock_shelf(self):
         """Restock all boxes onto industrial shelf."""
+        if self._manual_state != "idle":
+            return
         self._log_event("Restocking industrial warehouse shelves...")
         self.sim.send_command("RESET_SCENE")
 
@@ -2506,6 +2813,18 @@ class RoboWarehouseApp:
             self._set_sim_busy(True)
             self.lbl_status.config(text=str(data))
             self._log_event(str(data))
+
+        elif event == "MANUAL_STATE":
+            state, message, snapshot = data
+            self._set_manual_state(state)
+            self.lbl_status.config(text=message)
+            if snapshot is not None:
+                self._render_box_cards(snapshot["boxes"])
+                self._log_event(message)
+
+        elif event == "MANUAL_STATUS":
+            if self._manual_state == "active":
+                self.lbl_status.config(text=data)
 
         elif event == "DISPATCH_PROGRESS":
             self.lbl_status.config(text=data)
@@ -2602,6 +2921,8 @@ class RoboWarehouseApp:
         elif event == "ERROR":
             if not self.sim.running:
                 self._sim_ready = False
+                if self._manual_state != "idle":
+                    self._set_manual_state("idle")
                 self.status_pill.config(text="Simulation stopped", bg=self.colors["red_bg"], fg=self.colors["text"])
                 if self.sim_photo is None:
                     self.viewport_label.config(text="3D view unavailable. See the status bar.")
@@ -2655,6 +2976,7 @@ class RoboWarehouseApp:
 
     def _on_close(self):
         """Clean shutdown of simulation and UI."""
+        self._clear_manual_input()
         try:
             if hasattr(self, "_poll_timer_id") and self._poll_timer_id and self.root.winfo_exists():
                 self.root.after_cancel(self._poll_timer_id)

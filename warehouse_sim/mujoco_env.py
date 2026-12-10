@@ -58,6 +58,8 @@ ARM_STANCES = {
     "Inspection": (0.40, -0.30, -1.28, 0.23, -0.60),
 }
 DEFAULT_ARM_STANCE = "Ready"
+GRIPPER_CAMERA = "gripper_camera"
+GRASP_ASSIST_REACH = 0.17
 WRIST_OFFSET = 0.080
 APPROACH_CONTACT_TOLERANCE = 0.0006
 
@@ -159,6 +161,7 @@ class MuJoCoWarehouseEnv:
         self.dispatch_callback = None
         self.trajectory_start_time = 0.0
         self.zero_velocity = np.zeros(len(joints))
+        self.manual_velocity = np.zeros(3)
         self.motion = ArmMotionPlanner(
             self.model, self.joint_qpos_adr, self.joint_dof_adr, self.joint_limits,
             self.ee_site_id, self.finger_addresses, {self.model.geom(name).id for name in self.gripper.grip_geoms},
@@ -333,6 +336,8 @@ class MuJoCoWarehouseEnv:
                 <!-- Common tool flange -->
                 <body name='panda_hand' pos='0 0 0.06'>
                   <geom name='hand' {palm} material='franka_white'/>
+                  <camera name='{GRIPPER_CAMERA}' pos='-0.138 0 -0.015'
+                          xyaxes='0 -1 0 -{self.gripper.reach + 0.015:.6f} 0 0.138' fovy='77'/>
                   {self.gripper.geometry}
                   <site name='end_effector' pos='0 0 {self.gripper.reach}' size='0.008' rgba='0.25 0.75 0.95 0.4'/>
                 </body>
@@ -400,6 +405,7 @@ class MuJoCoWarehouseEnv:
             self.data.qpos[self.face_qpos] = self.face_quat
             self.face_grip.release()
         self.gripped_sku = None
+        self.grasp_origin = None
         self.data.qpos[self.joint_qpos_adr] = self.target_joint_positions
         self.data.qpos[self.finger_addresses] = self.target_finger_position
         self.data.ctrl[self.jaw_actuators] = self.target_finger_position
@@ -428,7 +434,7 @@ class MuJoCoWarehouseEnv:
     def get_gripped_sku(self) -> Optional[str]:
         return self.gripped_sku
 
-    def _opposing_jaw_contact(self) -> Optional[str]:
+    def _opposing_jaw_contact(self, expected_sku=None) -> Optional[str]:
         """Find an item bearing load on the inside of each finger."""
         touches = {}
         force = np.zeros(6)
@@ -442,7 +448,8 @@ class MuJoCoWarehouseEnv:
             if a not in pads:
                 continue
             body = self.model.geom_bodyid[b]
-            if body not in self.box_skus:
+            sku = self.box_skus.get(body)
+            if sku is None or (expected_sku is not None and sku != expected_sku):
                 continue
             jaw_center = self.data.geom_xpos[a]
             into_claw = tip - jaw_center
@@ -459,7 +466,7 @@ class MuJoCoWarehouseEnv:
                 finger = self.model.geom_bodyid[a]
                 fingers[finger] = contact.frame[:3].copy() * np.sign(contact.frame[:3] @ into_claw)
                 if len(fingers) == len(self.finger_addresses):
-                    return self.box_skus[body]
+                    return sku
         if len(self.finger_addresses) == 3:
             for body, fingers in touches.items():
                 profile = ITEM_SHAPES[self.item_shapes[self.box_skus[body]]]
@@ -476,9 +483,18 @@ class MuJoCoWarehouseEnv:
             self.face_grip.engage(expected_sku)
             self._wait(0.19)
             return self.gripped_sku
-        self._wait(0.28, finger_position=0.0)
-        sku = self._opposing_jaw_contact()
-        if sku is None or (expected_sku is not None and sku != expected_sku):
+        origins = {sku: self._pickup_pose(sku) for sku in self.box_bodies}
+        last_contact = None
+
+        def stable_contact():
+            nonlocal last_contact
+            contact = self._opposing_jaw_contact(expected_sku)
+            stable = contact if contact == last_contact else None
+            last_contact = contact
+            return stable
+
+        sku = self._wait(0.32, finger_position=0.0, until=stable_contact)
+        if sku is None:
             return None
 
         # Stabilize the grasp at the pose the physics already produced. The box
@@ -493,8 +509,18 @@ class MuJoCoWarehouseEnv:
         mujoco.mju_mat2Quat(frame[6:10], (hand_rotation.T @ box_rotation).ravel())
         self.data.eq_active[constraint] = True
         self.gripped_sku = sku
+        self.grasp_origin = sku, origins[sku], self.get_joint_positions()
+        squeeze = 0.018 if self.gripper.pivoting_fingers else 0.0018
+        self.target_finger_position = max(0.0, min(self.data.qpos[self.finger_addresses]) - squeeze)
         mujoco.mj_forward(self.model, self.data)
         return sku
+
+    def _pickup_pose(self, sku):
+        origin = self.get_box_position(sku)
+        vertical = self.data.xmat[self.box_bodies[sku]].reshape(3, 3)[2]
+        shape = ITEM_SHAPES[self.item_shapes[sku]]
+        orientation = self.data.site_xmat[self.ee_site_id].reshape(3, 3).copy()
+        return origin, origin[2] - shape.support_radius(vertical), self.get_end_effector_pos(), orientation
 
     def _finger_opening_for(self, sku):
         if sku is not None and ITEM_SHAPES[self.item_shapes[sku]].geom_type == "box":
@@ -508,6 +534,7 @@ class MuJoCoWarehouseEnv:
         elif self.gripped_sku is not None:
             self.data.eq_active[self.grasp_constraints[self.gripped_sku]] = False
         self.gripped_sku = None
+        self.grasp_origin = None
         self._wait(duration, finger_position=opening if self.finger_addresses else None)
 
     def _set_kinematic_pose(self, joints, velocity):
@@ -536,7 +563,11 @@ class MuJoCoWarehouseEnv:
             grip_wrench = self.face_grip.step(self.data)
             self.gripped_sku = self.face_grip.held_sku
             if grip_wrench is not None:
-                self.data.xfrc_applied[grip_wrench[0]] += grip_wrench[1]
+                body, wrench = grip_wrench
+                sku = self.box_skus[body]
+                if self.grasp_origin is None or self.grasp_origin[0] != sku:
+                    self.grasp_origin = sku, self._pickup_pose(sku), self.get_joint_positions()
+                self.data.xfrc_applied[body] += wrench
         try:
             self.conveyor.step(self.data, "DISPATCHED" in self.box_status.values())
         finally:
@@ -570,12 +601,12 @@ class MuJoCoWarehouseEnv:
         )
         self._sync_view((count % 8 or 8) * dt, moving=True)
 
-    def _follow_path(self, path, duration, held_sku=None, stop_at_waypoints=False):
+    def _follow_path(self, path, duration, held_sku=None, stop_at_waypoints=False, *, cancelled=None):
         if stop_at_waypoints and len(path) > 2:
             self.motion.snapshot(self.data, held_body=self.box_bodies.get(held_sku))
             sections = self.motion.blend_joint_path(path)
             for section in sections:
-                self._follow_path(section, max(0.45, duration / len(sections)), held_sku)
+                self._follow_path(section, max(0.45, duration / len(sections)), held_sku, cancelled=cancelled)
             return
 
         points = np.asarray(path)
@@ -592,6 +623,10 @@ class MuJoCoWarehouseEnv:
         steps = math.ceil(max(duration, length * speed_factor, acceleration_time) / dt)
         previous = self.get_joint_positions()
         for index in range(1, steps + 1):
+            if cancelled is not None and cancelled():
+                self.data.qvel[self.joint_dof_adr] = 0.0
+                mujoco.mj_forward(self.model, self.data)
+                raise MotionBlocked("Grasp alignment cancelled.")
             progress = index / steps
             blend = progress**3 * (10.0 + progress * (-15.0 + 6.0 * progress))
             joints = np.array([np.interp(blend * length, distances, axis) for axis in points.T])
@@ -602,7 +637,7 @@ class MuJoCoWarehouseEnv:
         self.data.qvel[self.joint_dof_adr] = 0.0
         mujoco.mj_forward(self.model, self.data)
 
-    def _wait(self, duration, finger_position=None):
+    def _wait(self, duration, finger_position=None, *, until=None):
         dt = self.model.opt.timestep
         steps = math.ceil(duration / dt)
         initial = self.target_finger_position
@@ -611,7 +646,13 @@ class MuJoCoWarehouseEnv:
                 progress = min(1.0, index * dt / 0.16)
                 self.target_finger_position = initial + (finger_position - initial) * progress
             self._physics_step(self.target_joint_positions, self.zero_velocity)
+            if until is not None:
+                result = until()
+                if result is not None:
+                    self._finish_motion_tick(index, index, self.zero_velocity, dt)
+                    return result
             self._finish_motion_tick(index, steps, self.zero_velocity, dt)
+        return None
 
     def set_arm_stance(self, stance: str, *, exact=False):
         goal = np.array(ARM_STANCES[stance])
@@ -711,6 +752,176 @@ class MuJoCoWarehouseEnv:
         if path is None:
             raise MotionBlocked("That step is out of reach or blocked by an obstacle.")
         self._follow_path(path, 0.26, held)
+
+    def step_manual_control(self, direction, aim=(0.0, 0.0), *, steps=3):
+        """Ease toward the requested motion and slide along blocked directions."""
+        dt = self.model.opt.timestep
+        interval = dt * steps
+        camera = self.data.camera(GRIPPER_CAMERA).xmat.reshape(3, 3)
+        right = camera[:2, 0].copy()
+        if np.linalg.norm(right) < 1e-5:
+            right = np.array([-camera[1, 2], camera[0, 2]])
+        right /= np.linalg.norm(right)
+        heading = np.array([-right[1], right[0]])
+        forward, sideways, vertical = direction
+        command = np.array([*(forward * heading + sideways * right), vertical])
+        held_body = self.box_bodies.get(self.get_gripped_sku())
+        speed = 0.11 if held_body is not None else 0.23
+        command *= speed / max(1.0, np.linalg.norm(command))
+        blend = -math.expm1(-interval / 0.048)
+        self.manual_velocity += (command - self.manual_velocity) * blend
+        translating = np.linalg.norm(self.manual_velocity) > 0.002
+        if not translating and not any(aim):
+            self.manual_velocity.fill(0.0)
+            self.step_simulation(steps)
+            return
+
+        self.motion.snapshot(self.data, held_body=held_body)
+        current = self.get_joint_positions()
+        turn = self.zero_velocity.copy()
+        pitch_sign = math.copysign(1.0, -(camera[:, 0] @ self.data.joint("wrist_pitch").xaxis))
+        turn[[0, 3]] = -aim[0] / interval, pitch_sign * aim[1] / interval
+        limit = 2.6 if held_body is None else 1.4
+        goal = self._manual_step_goal(current, turn, translating, interval, limit)
+        if goal is None:
+            self.manual_velocity.fill(0.0)
+            raise MotionBlocked("The arm is blocked. Try a different angle or back away.")
+        velocity = (goal - current) / interval
+        for step in range(1, steps + 1):
+            self._physics_step(current + velocity * (step * dt), velocity, moving=True, held_body=held_body)
+        mujoco.mj_forward(self.model, self.data)
+        self._sync_view(interval)
+
+    def _manual_step_goal(self, current, turn, translating, interval, limit):
+        def clear_step(velocity):
+            velocity = velocity / max(1.0, np.max(np.abs(velocity)) / limit)
+            goal = np.clip(current + interval * velocity, self.motion.low, self.motion.high)
+            if np.max(np.abs(goal - current)) >= 1e-6 and self.motion.edge_obstacle(current, goal) is None:
+                return goal
+            return None
+
+        if translating:
+            velocity = self.manual_velocity
+            for weight in (0.09, 0.025):
+                joints = self.motion.steer_tool(self.data, velocity, weight)
+                for candidate in (joints + turn, joints, 0.45 * joints):
+                    goal = clear_step(candidate)
+                    if goal is not None:
+                        return goal
+            # Preserve a clear component of a diagonal input at a shelf edge.
+            for axis in np.argsort(-np.abs(velocity)):
+                if abs(velocity[axis]) < 0.005:
+                    continue
+                component = np.zeros(3)
+                component[axis] = velocity[axis]
+                goal = clear_step(self.motion.steer_tool(self.data, component, 0.045))
+                if goal is not None:
+                    return goal
+        return clear_step(turn)
+
+    def _item_under_reticle(self):
+        camera = self.data.camera(GRIPPER_CAMERA)
+        origin = camera.xpos
+        ray = -camera.xmat.reshape(3, 3)[:, 2].copy()
+        limit = np.linalg.norm(self.get_end_effector_pos() - origin) + GRASP_ASSIST_REACH
+        hit = None
+        for geom in range(self.model.ngeom):
+            if geom in self.motion.robot_geoms or self.model.geom_contype[geom] == 0:
+                continue
+            distance = mujoco.mju_rayGeom(self.data.geom_xpos[geom], self.data.geom_xmat[geom],
+                                          self.model.geom_size[geom], origin, ray, self.model.geom_type[geom])
+            if 0.0 <= distance < limit:
+                limit = distance
+                hit = self.box_skus.get(self.model.geom_bodyid[geom])
+        return hit
+
+    def grab_manually(self, cancelled=None):
+        """Align to an item just under the reticle, then grip through the normal physics."""
+        sku = self._item_under_reticle()
+        if sku is None:
+            return self._close_gripper()
+        self._check_gripper_compatibility(sku)
+        if self.finger_addresses and self.target_finger_position < self._finger_opening_for(sku) - 0.002:
+            self._open_gripper(0.20, for_sku=sku)
+        plan = self._nearby_grasp_path(sku)
+        if plan is not None:
+            path, pad_quat = plan
+            if pad_quat is not None:
+                self._aim_face_tool(pad_quat)
+            self._follow_path(path, 0.38, stop_at_waypoints=True, cancelled=cancelled)
+        if cancelled is not None and cancelled():
+            return None
+        return self._close_gripper(sku)
+
+    def _nearby_grasp_path(self, sku):
+        """Find a short local entry without sweeping the arm across the workcell."""
+        tip = self.get_end_effector_pos()
+        current = self.get_joint_positions()
+        position = self.get_box_position(sku)
+        self.motion.snapshot(self.data)
+        if self.face_grip is None:
+            targets = ((point, rotation, None) for point, rotation, _, _ in self._grasp_targets(sku, position, current))
+        else:
+            targets = ((point, rotation, normal) for point, normal, rotation in self._surface_grasp_targets(sku, position))
+
+        candidates = []
+        for point, rotation, normal in targets:
+            if np.linalg.norm(point - tip) > GRASP_ASSIST_REACH:
+                continue
+            for goal, fitted in self.motion.pose_solutions(point, rotation, current):
+                if np.max(np.abs(goal - current)) > 1.15:
+                    continue
+                pad_quat = self._face_grasp_quat(fitted, normal) if normal is not None else None
+                if normal is None or pad_quat is not None:
+                    candidates.append((goal, point, fitted, pad_quat))
+
+        staged = []
+        for goal, point, fitted, pad_quat in sorted(candidates, key=lambda item: np.linalg.norm(item[0] - current))[:48]:
+            if pad_quat is not None and not self._face_tilt_is_clear(current, pad_quat):
+                continue
+            if self.motion.configuration_obstacle(goal) is not None:
+                continue
+            if self._grasp_sweep_clear([current, goal]):
+                return [current, goal], pad_quat
+            staged.append((goal, point, fitted, pad_quat))
+
+        for goal, point, fitted, pad_quat in staged:
+            if pad_quat is not None:
+                self.motion.data.qpos[self.face_qpos] = pad_quat
+            for distance in (0.035, 0.065):
+                hover = point - distance * fitted[:, 2]
+                if np.linalg.norm(hover - tip) > GRASP_ASSIST_REACH:
+                    continue
+                for staging, _ in self.motion.pose_solutions(hover, fitted, current):
+                    path = [current, staging, goal]
+                    if np.max(np.abs(staging - current)) <= 1.15 and self._grasp_sweep_clear(path):
+                        return path, pad_quat
+        return None
+
+    def return_from_manual_control(self):
+        """Replace a held item at its pickup point, then park in the exact Ready pose."""
+        sku = self.get_gripped_sku()
+        if sku is not None:
+            if self.grasp_origin is None or self.grasp_origin[0] != sku:
+                raise MotionBlocked(f"The pickup position for {sku} is unknown. Place it manually.")
+            _, pickup, pickup_joints = self.grasp_origin
+            with self.conveyor.pause_for_placement():
+                if not self._put_back(sku, pickup, pickup_joints=pickup_joints):
+                    raise MotionBlocked(f"No clear route to return {sku} to its pickup position.")
+            # Back the open tool away from the support before turning toward Ready.
+            self.motion.snapshot(self.data)
+            current = self.get_joint_positions()
+            tip = self.get_end_effector_pos()
+            frame = self.data.site_xmat[self.ee_site_id].reshape(3, 3).copy()
+            for distance in (0.15, 0.09, 0.045):
+                retreat = self.motion.straight_path(current, tip - distance * frame[:, 2], frame)
+                if retreat is not None:
+                    self._follow_path(retreat, 0.5)
+                    break
+        else:
+            self._open_gripper()
+        self._return_to_stance(DEFAULT_ARM_STANCE)
+        return sku
 
     @staticmethod
     def _tool_frame(lateral, forward):
@@ -856,12 +1067,10 @@ class MuJoCoWarehouseEnv:
         candidates = []
         for target, normal, requested in self._surface_grasp_targets(sku, position):
             for grasp, orientation in self.motion.pose_solutions(target, requested, current):
-                local_normal = -orientation.T @ normal
-                if local_normal[2] < math.cos(FACE_TILT_LIMIT - 0.005):
+                pad_quat = self._face_grasp_quat(orientation, normal)
+                if pad_quat is None:
                     continue
-                pad_quat = np.empty(4)
-                mujoco.mju_quatZ2Vec(pad_quat, local_normal)
-                outward_directions = (normal, -orientation[:, 2]) if local_normal[2] < 0.995 else (normal,)
+                outward_directions = (normal, -orientation[:, 2]) if -orientation[:, 2] @ normal < 0.995 else (normal,)
                 hovers = [target + outward * distance for outward in outward_directions
                           for distance in (0.14, 0.095, 0.06, 0.035, 0.022)]
                 candidates.append((grasp, orientation, hovers, pad_quat))
@@ -884,6 +1093,15 @@ class MuJoCoWarehouseEnv:
         if candidates:
             raise MotionBlocked(f"No clear path to a flat face on {sku}.")
         raise MotionBlocked(f"No flat face on {sku} is within the tool's reach.")
+
+    @staticmethod
+    def _face_grasp_quat(orientation, normal):
+        local_normal = -orientation.T @ normal
+        if local_normal[2] < math.cos(FACE_TILT_LIMIT - 0.005):
+            return None
+        quat = np.empty(4)
+        mujoco.mju_quatZ2Vec(quat, local_normal)
+        return quat
 
     def _level_jaw_frames(self, position, current, requested):
         for _, fitted in self.motion.pose_solutions(position, requested, current):
@@ -954,14 +1172,36 @@ class MuJoCoWarehouseEnv:
                         if inset:
                             yield target, rotated, np.array([0.09, 0.05 * toward_aisle[1], 0.012]), True
 
+    def _far_sphere_grasps(self, position):
+        """Reach the exposed side of a round item in a far shelf slot."""
+        reach = position[:2] - self.motion.shoulder[:2]
+        distance = np.linalg.norm(reach)
+        if distance < 0.60:
+            return
+        forward = np.array([*(reach / distance), 0.0])
+        lateral = np.cross([0.0, 0.0, 1.0], forward)
+        for inset in (0.017, 0.030, 0.043):
+            for side in (0.014, -0.014):
+                for height in (0.025, 0.012):
+                    target = position - inset * forward + side * lateral + [0.0, 0.0, height]
+                    for tilt in (1.52, 1.38):
+                        axis = math.sin(tilt) * forward + [0.0, 0.0, -math.cos(tilt)]
+                        frame = self._tool_frame(lateral, axis)
+                        for roll in (-0.40, 0.40, math.pi, 0.0):
+                            fitted = frame @ self._with_yaw(np.eye(3), roll)
+                            yield target, fitted, np.array([0.032, 0.0, 0.008]), True
+                            yield target, fitted, np.array([0.040, 0.0, 0.0]), True
+
     def _grasp_targets(self, sku, position, current):
         shape = ITEM_SHAPES[self.item_shapes[sku]]
-        grip_height = 0.002 if shape.geom_type == "capsule" else 0.009
+        grip_height = {"capsule": 0.002, "steel_puck": 0.018}.get(self.item_shapes[sku], 0.009)
         jaw_target = position + np.array([0.0, 0.0, grip_height])
         for frame, offset in self._jaw_grasp_poses(sku, position):
             yield jaw_target, frame, offset, False
         if position[2] >= GROUND_BOX_HEIGHT:
             yield from self._short_shelf_grasps(position, current)
+            if shape.geom_type == "sphere" and self.get_box_shelf(sku) is not None:
+                yield from self._far_sphere_grasps(position)
             if self.gripper.pivoting_fingers:
                 yield from self._claw_shelf_grasps(position, current)
             if shape.geom_type == "box" and (self.gripper.pivoting_fingers or self.gripper_type == "v_jaw"):
@@ -1090,11 +1330,7 @@ class MuJoCoWarehouseEnv:
         held = self.get_gripped_sku()
         if held is not None:
             raise MotionBlocked(f"Release {held} before approaching another box.")
-        profile = ITEM_SHAPES[self.item_shapes[sku]]
-        if self.gripper.magnetic and not profile.ferromagnetic:
-            raise MotionBlocked(f"The magnetic head needs an iron block or a steel puck to grip {sku}.")
-        if self.face_grip is not None and not profile.flat_face_axes and profile.geom_type != "sphere":
-            raise MotionBlocked(f"Fit jaws to pick {sku}. The cup cannot seal on this shape.")
+        self._check_gripper_compatibility(sku)
         self._open_gripper(0.22, for_sku=sku)
         body = self.box_bodies[sku]
         dof = self.model.jnt_dofadr[self.model.body_jntadr[body]]
@@ -1112,6 +1348,13 @@ class MuJoCoWarehouseEnv:
     def approach_box(self, sku):
         """Align the fitted tool for a manual grasp."""
         self._approach_box(sku)
+
+    def _check_gripper_compatibility(self, sku):
+        profile = ITEM_SHAPES[self.item_shapes[sku]]
+        if self.gripper.magnetic and not profile.ferromagnetic:
+            raise MotionBlocked(f"The magnetic head needs an iron block or a steel puck to grip {sku}.")
+        if self.face_grip is not None and not profile.flat_face_axes and profile.geom_type != "sphere":
+            raise MotionBlocked(f"Fit jaws to pick {sku}. The cup cannot seal on this shape.")
 
     def _lifted_shelf_exit(self, current, target, orientation):
         """Lift the item clear of its deck before withdrawing it."""
@@ -1354,10 +1597,11 @@ class MuJoCoWarehouseEnv:
             if self._face_tilt_is_clear(self.get_joint_positions(), neutral):
                 self._aim_face_tool(neutral)
 
-    def _return_to_stance(self):
+    def _return_to_stance(self, stance=None):
+        stance = stance or self.arm_stance
         self._center_face_tool()
         try:
-            self.set_arm_stance(self.arm_stance, exact=True)
+            self.set_arm_stance(stance, exact=True)
         except MotionBlocked:
             self.motion.snapshot(self.data)
             frame = self.data.site_xmat[self.ee_site_id].reshape(3, 3).copy()
@@ -1366,7 +1610,7 @@ class MuJoCoWarehouseEnv:
             if path is None:
                 raise
             self._follow_path(path, 0.45)
-            self.set_arm_stance(self.arm_stance, exact=True)
+            self.set_arm_stance(stance, exact=True)
         self._center_face_tool()
 
     def _withdraw_with_load(self, sku, orientation, hover, entry, lift_from_shelf):
@@ -1386,23 +1630,39 @@ class MuJoCoWarehouseEnv:
             raise MotionBlocked(f"No clear route to lift {sku} out of its position.")
         self._follow_path(retreat, 0.85, held_sku=sku, stop_at_waypoints=True)
 
-    def _put_back(self, sku, pickup):
+    def _put_back(self, sku, pickup, *, pickup_joints=None):
         """Only release above the original support, using the live grasp pose."""
         origin, support_height, tip, orientation = pickup
         body = self.box_bodies[sku]
         shape = ITEM_SHAPES[self.item_shapes[sku]]
         self.motion.snapshot(self.data, held_body=body)
+        manual_return = pickup_joints is not None
+        horizontal_tolerance = 0.009 if manual_return else 0.022
+        drop_limit = 0.010 if manual_return else 0.036
 
         def over_support(data):
             position = data.xpos[body]
             frame = data.xmat[body].reshape(3, 3)
             gap = position[2] - shape.support_radius(frame[2]) - support_height
-            return np.linalg.norm(position[:2] - origin[:2]) < 0.022 and -0.003 <= gap <= 0.036
+            return np.linalg.norm(position[:2] - origin[:2]) < horizontal_tolerance and -0.003 <= gap <= drop_limit
 
         current = self.get_joint_positions()
-        if not over_support(self.data) or not self._opens_clear_at(current, sku):
+        needs_move = not over_support(self.data) or not self._opens_clear_at(current, sku)
+        if needs_move:
             goals = []
-            for rise in (0.010, 0.022):
+            rises = (0.010, 0.022)
+            if manual_return:
+                obstacle = self.motion.configuration_obstacle(pickup_joints)
+                if (obstacle is None and over_support(self.motion.data)
+                        and self._opens_clear_at(pickup_joints, sku)):
+                    goals.append(pickup_joints)
+                # Place the carried body, accounting for the offset acquired during the grasp.
+                frame = self.motion.data.xmat[body].reshape(3, 3)
+                seated = origin.copy()
+                seated[2] = support_height + shape.support_radius(frame[2])
+                tip = tip + seated - self.motion.data.xpos[body]
+                rises = (0.001, 0.004, 0.008)
+            for rise in rises:
                 for joints, _ in self.motion.pose_solutions(tip + [0.0, 0.0, rise], orientation, current):
                     if (self.motion.configuration_obstacle(joints) is None and over_support(self.motion.data)
                             and self._opens_clear_at(joints, sku)):
@@ -1411,9 +1671,17 @@ class MuJoCoWarehouseEnv:
             if path is None:
                 return False
             self._follow_path(path, 0.95, held_sku=sku, stop_at_waypoints=True)
+        if manual_return:
+            self._wait(0.18)
+        if manual_return or needs_move:
             self.motion.snapshot(self.data, held_body=body)
-            if not over_support(self.data) or not self._opens_clear_at(self.get_joint_positions(), sku):
+            if (self.get_gripped_sku() != sku or not over_support(self.data)
+                    or not self._opens_clear_at(self.get_joint_positions(), sku)):
                 return False
+        if manual_return and self.finger_addresses:
+            # Unload the opposing pads before removing grasp stabilization. Otherwise
+            # uneven jaw pressure can send a round item rolling on release.
+            self._wait(0.20, finger_position=self._finger_opening_for(sku))
         self._open_gripper(0.40)
         return True
 
@@ -1440,11 +1708,9 @@ class MuJoCoWarehouseEnv:
         try:
             if held is None:
                 orientation, hover, entry = self._approach_box(sku, require_exit=True)
-                origin = self.get_box_position(sku)
-                vertical = self.data.xmat[self.box_bodies[sku]].reshape(3, 3)[2]
-                support_height = origin[2] - shape.support_radius(vertical)
-                if shelf_index is not None or origin[2] < GROUND_BOX_HEIGHT:
-                    pickup = origin, support_height, self.get_end_effector_pos(), orientation
+                if shelf_index is not None or self.get_box_position(sku)[2] < GROUND_BOX_HEIGHT:
+                    pickup = self._pickup_pose(sku)
+                    pickup = (*pickup[:3], orientation)
                 self._report_dispatch(f"Gripping {sku}")
                 if self._close_gripper(sku) is None:
                     self._open_gripper(0.22)

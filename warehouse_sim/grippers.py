@@ -52,7 +52,10 @@ class GripperModel:
 def _jaw_tool(label, description, grooved=False):
     bodies = []
     pads = []
+    stems = []
     for index, (name, sign, pad) in enumerate((("left", 1, "lf"), ("right", -1, "rf")), 1):
+        stem = f"{pad}_stem"
+        stems.append(stem)
         if grooved:
             segments = []
             for edge in (-1, 1):
@@ -71,7 +74,7 @@ def _jaw_tool(label, description, grooved=False):
         bodies.append(f"""
           <body name='panda_{name}finger' pos='0 {sign * FINGER_OFFSET} {FINGER_REACH}'>
             <joint name='panda_finger_joint{index}' type='slide' axis='0 {sign} 0' range='0 0.04' armature='0.004' damping='5'/>
-            <geom type='box' size='0.008 0.005 0.042' pos='0 0 -0.050' material='franka_silver'/>
+            <geom name='{stem}' type='box' size='0.008 0.005 0.042' pos='0 0 -0.050' material='franka_silver'/>
             {pad_xml}
           </body>""")
     pad_inset = 0.001 + 0.011 * math.sin(0.42) + 0.006 * math.cos(0.42) if grooved else FINGER_HALF_WIDTH
@@ -89,6 +92,7 @@ def _jaw_tool(label, description, grooved=False):
         """,
         closed_gap=2.0 * (FINGER_OFFSET - pad_inset),
         box_open_position=0.037 if grooved else OPEN_GRIPPER_TRAVEL / 2.0,
+        load_geoms=tuple(stems) if grooved else (),
     )
 
 
