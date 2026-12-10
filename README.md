@@ -42,9 +42,9 @@ pip install -r requirements.txt
 
 ### 1. Launch RoboWarehouse Studio (Recommended)
 
-After extracting the ZIP and installing the requirements, double-click **Launch RoboWarehouse Studio.bat**. The launcher creates a **RoboWarehouse Studio** shortcut with the app logo in the extracted folder. You can open the app from that shortcut on later runs.
+After extracting the ZIP and installing the requirements, double-click **RoboWarehouse Studio.exe**, the application with the robot-arm icon. The Windows launcher starts the simulator from the extracted folder.
 
-You can also run:
+You can also launch it from a terminal:
 
 ```bash
 python app.py
@@ -89,14 +89,15 @@ python -m warehouse_sim.mujoco_main --box 1 --export-trajectory
 ```
 EDI_improved/
 ├── app.py                      # Desktop Studio root launcher
-├── Launch RoboWarehouse Studio.bat  # Windows launcher and local shortcut setup
+├── RoboWarehouse Studio.exe    # Windows launcher with embedded app icon
+├── launcher/Program.cs         # Windows launcher source
 ├── requirements.txt            # Python dependencies (MuJoCo, NumPy)
 ├── layout.json                 # Workcell layout specification (arm, shelves, conveyor, boxes)
 ├── deploy_real_franka.py       # Physical Franka hardware deployment runner (FCI / frankapy)
 ├── exported_trajectory.json    # Exported joint trajectory data (JSON)
 └── warehouse_sim/
     ├── __init__.py             # Package exports
-    ├── assets/robowarehouse.ico # Windows app and shortcut icon
+    ├── assets/robowarehouse.ico # Windows launcher and window icon
     ├── app.py                  # RoboWarehouse Studio GUI & embedded 3D viewport
     ├── mujoco_env.py           # MuJoCo PBR simulation engine & kinematics
     ├── mujoco_main.py          # Standalone CLI simulation runner
@@ -107,6 +108,14 @@ EDI_improved/
     ├── layout_manager.py       # Workcell layout validation & JSON persistence
     ├── hardware_bridge.py      # Trajectory recorder & physical hardware bridge
     └── config.py               # Geometric dimensions, physics constants & catalog
+```
+
+Rebuild the Windows launcher from the project root in PowerShell.
+
+```powershell
+& "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:winexe /platform:anycpu /optimize+ `
+    /reference:System.Windows.Forms.dll '/win32icon:warehouse_sim\assets\robowarehouse.ico' `
+    '/out:RoboWarehouse Studio.exe' launcher\Program.cs
 ```
 
 ---

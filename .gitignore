@@ -21,5 +21,6 @@ simulated_trajectory.json
 simulated_trajectory.csv
 exported_trajectory.csv
 
-# Installers - do not commit these, download from official sources instead
+# Keep third-party installers out of the repository.
 *.exe
+!/RoboWarehouse Studio.exe
