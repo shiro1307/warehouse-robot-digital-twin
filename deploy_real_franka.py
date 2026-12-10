@@ -24,6 +24,11 @@ def execute_on_hardware(trajectory_file: str, robot_ip: str, execution_speed: fl
         data = json.load(f)
 
     actions = data.get("actions", [])
+    names = data.get("joint_names")
+    if (names is not None and len(names) != 7) or any(
+        len(point.get("joints", [])) != 7 for action in actions for point in action.get("waypoints", [])
+    ):
+        raise ValueError("Franka deployment requires seven joint angles per waypoint.")
     print(f"Loaded {len(actions)} action sequences.")
 
     if not HAS_FRANKAPY:

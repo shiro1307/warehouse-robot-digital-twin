@@ -2,8 +2,8 @@
 RoboWarehouse Simulation & Digital Twin.
 
 High-fidelity MuJoCo Physically-Based Rendering (PBR) simulation of an industrial
-warehouse fulfillment workcell with the Franka Emika Panda 7-DOF arm, interactive
-cantilever shelving, conveyor dispatch, and direct physical robot trajectory bridge.
+warehouse fulfillment workcell with a five-axis arm, interchangeable grippers,
+interactive cantilever shelving, conveyor dispatch, and simulation trajectory export.
 """
 
 __version__ = "2.0.0"

@@ -11,7 +11,7 @@
   },
   "conveyor": {
     "position": [
-      1.05,
+      1.06,
       0.0,
       0.22
     ],
@@ -24,8 +24,8 @@
     {
       "name": "Left Shelf Rack",
       "position": [
-        0.3,
-        -0.3,
+        0.36,
+        -0.54,
         0.3
       ],
       "levels": [
@@ -38,7 +38,7 @@
       "name": "Right Shelf Rack",
       "position": [
         0.3,
-        0.3,
+        0.56,
         0.3
       ],
       "levels": [
@@ -53,38 +53,41 @@
       "sku": "TOOL-202",
       "name": "Precision Hand Tools",
       "spawn_position": [
-        0.38,
-        -0.18,
-        0.28
+        0.44,
+        -0.42,
+        0.276
       ],
-      "category": 1
+      "category": 1,
+      "shape": "iron_block"
     },
     {
       "sku": "PHAR-505",
       "name": "First Aid & Safety",
       "spawn_position": [
-        0.38,
-        -0.42,
+        0.44,
+        -0.66,
         0.43
       ],
-      "category": 1
+      "category": 1,
+      "shape": "sphere"
     },
     {
       "sku": "BOOK-303",
       "name": "Technical Manuals",
       "spawn_position": [
-        0.38,
-        -0.18,
-        0.58
+        0.44,
+        -0.42,
+        0.576
       ],
-      "category": 2
+      "category": 2,
+      "shape": "iron_block"
     },
     {
       "sku": "AUTO-404",
       "name": "Robotic Sensors Pack",
       "spawn_position": [
-        0.38,
-        0.18,
+        0.361,
+        0.488,
         0.28
       ],
       "category": 0
@@ -94,7 +97,7 @@
       "name": "Microcontroller Kits",
       "spawn_position": [
         0.38,
-        0.42,
+        0.68,
         0.43
       ],
       "category": 0
@@ -103,9 +106,9 @@
       "sku": "PACK-606",
       "name": "Industrial Fasteners",
       "spawn_position": [
-        0.38,
-        0.18,
-        0.58
+        0.314,
+        0.622,
+        0.035
       ],
       "category": 2
     }

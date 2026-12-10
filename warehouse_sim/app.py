@@ -29,22 +29,24 @@ if sys.platform == "win32":
     except Exception:
         pass
 
+import copy
 import time
 import math
-import json
 import queue
+import subprocess
 import threading
 from typing import Dict, List, Optional, Tuple
 
+import mujoco
 import numpy as np
 
 import tkinter as tk
-from tkinter import ttk, messagebox, filedialog
+from tkinter import ttk, messagebox
 
-from warehouse_sim import config
-from warehouse_sim.mujoco_env import MuJoCoWarehouseEnv
-from warehouse_sim.layout_manager import LayoutManager
-from warehouse_sim.hardware_bridge import HardwareBridge
+from warehouse_sim.arm_motion import MotionBlocked
+from warehouse_sim.grippers import DEFAULT_GRIPPER, GRIPPERS
+from warehouse_sim.mujoco_env import ARM_JOINT_NAMES, ARM_STANCES, DEFAULT_ARM_STANCE, MuJoCoWarehouseEnv
+from warehouse_sim.layout_manager import ARM_MODEL, DEFAULT_LAYOUT_FILE, GROUND_BOX_HEIGHT, ITEM_SHAPES, LayoutManager
 
 
 # ---------------------------------------------------------------------------
@@ -59,24 +61,37 @@ class SimEngine:
     or pop-out native GLFW OpenGL window.
     """
 
+    CAMERA_COMMANDS = {"ORBIT_CAM", "PAN_CAM", "ZOOM_CAM", "SET_CAMERA"}
+    CAMERA_PRESETS = {
+        "isometric": (2.4, 135.0, -22.0, (0.55, 0.0, 0.35)),
+        "top_down": (2.2, 90.0, -89.0, (0.55, 0.0, 0.35)),
+        "conveyor": (1.4, 180.0, -18.0, (0.55, 0.35, 0.25)),
+        "front": (2.1, 90.0, -15.0, (0.55, 0.0, 0.35)),
+    }
+
     def __init__(self, ui_queue: queue.Queue, render_embedded: bool = True):
         self.ui_queue = ui_queue
         self.cmd_queue = queue.Queue()
+        self.camera_queue = queue.Queue()
         self.render_embedded = render_embedded
         self.render_w = 580
         self.render_h = 440
+        self.viewport_size = None
+        self._last_resize = (None, -math.inf)
         self.env = None
         self.renderer = None
         self.cam = None
         self.opt = None
+        self.camera_preset = "isometric"
         self.running = False
         self.thread: Optional[threading.Thread] = None
         self.is_busy = False
-        self.current_layout_file = "layout.json"
-        self.current_layout_data = None
+        self.current_layout_file = DEFAULT_LAYOUT_FILE
         self.last_render_time = 0.0
+        self.last_telemetry_time = 0.0
+        self.render_error = None
 
-    def start(self, layout_file: str = "layout.json"):
+    def start(self, layout_file: str = DEFAULT_LAYOUT_FILE):
         """Start the background simulation engine thread."""
         if self.running:
             return
@@ -89,167 +104,245 @@ class SimEngine:
         """Stop the background simulation engine."""
         self.running = False
         if self.thread and self.thread.is_alive():
-            self.cmd_queue.put(("STOP", None))
             self.thread.join(timeout=2.0)
 
     def send_command(self, cmd: str, data=None):
         """Send a thread-safe command to the simulation engine."""
-        self.cmd_queue.put((cmd, data))
+        target_queue = self.camera_queue if cmd in self.CAMERA_COMMANDS else self.cmd_queue
+        target_queue.put((cmd, data))
 
-    def _init_env(self):
-        """Instantiate environment with either embedded offscreen or native GUI viewer."""
-        if not self.running:
-            return
+    def set_viewport_size(self, width, height):
+        # Keep only the newest size while the sash or window is in motion.
+        if width > 1 and height > 1:
+            self.viewport_size = (width, height)
+
+    @staticmethod
+    def _create_renderer(model, size):
+        width, height = size
+        visual = model.vis.global_
+        original_size = visual.offwidth, visual.offheight
         try:
-            if self.env is not None:
-                try:
-                    self.env.close()
-                except Exception:
-                    pass
-                self.env = None
+            visual.offwidth, visual.offheight = size
+            return mujoco.Renderer(model, height=height, width=width)
+        finally:
+            visual.offwidth, visual.offheight = original_size
+
+    def _open_view(self, env, embedded):
+        """Attach the requested viewer to an existing MuJoCo scene."""
+        pose = self._camera_pose()
+        if self.camera_preset == "arm" and self.env is not None and env is not self.env:
+            old_base = self.env.model.body("panda_link0").pos
+            new_base = env.model.body("panda_link0").pos
+            pose = (*pose[:3], pose[3] + new_base - old_base)
+
+        if not embedded:
+            env._init_viewer()
+            if env.viewer is None:
+                raise RuntimeError("Could not open the MuJoCo pop-out viewer")
+            with env.viewer.lock():
+                self._position_camera(env.viewer.cam, pose)
+            env.viewer.sync()
+            return None, None, None
+
+        cam = mujoco.MjvCamera()
+        self._position_camera(cam, pose)
+        opt = self.opt if self.opt is not None else mujoco.MjvOption()
+        size = self.viewport_size or (self.render_w, self.render_h)
+        renderer = self._create_renderer(env.model, size)
+        return renderer, cam, opt
+
+    def _camera_pose(self):
+        cam = self.cam
+        if cam is None and self.env is not None and self.env.viewer is not None:
+            with self.env.viewer.lock():
+                cam = self.env.viewer.cam
+                return cam.distance, cam.azimuth, cam.elevation, cam.lookat.copy()
+        if cam is not None:
+            return cam.distance, cam.azimuth, cam.elevation, cam.lookat.copy()
+        return self.CAMERA_PRESETS["isometric"]
+
+    @staticmethod
+    def _position_camera(cam, pose):
+        cam.type = mujoco.mjtCamera.mjCAMERA_FREE
+        cam.distance, cam.azimuth, cam.elevation, lookat = pose
+        cam.lookat[:] = lookat
+
+    @staticmethod
+    def _close_renderer(renderer):
+        if renderer is None:
+            return
+        # Renderer.close frees OpenGL objects in the current context. Creating a
+        # replacement renderer makes its context current on this same thread.
+        context = getattr(renderer, "_gl_context", None)
+        if context is not None:
+            context.make_current()
+        renderer.close()
+
+    def _close_view(self):
+        try:
+            self._close_renderer(self.renderer)
+        finally:
             self.renderer = None
+            if self.env is not None:
+                self.env.close()
 
-            import mujoco
-            mode_str = "Embedded Viewport" if self.render_embedded else "Pop-Out Window"
-            self.ui_queue.put(("STATUS", f"Starting MuJoCo 3D Engine ({mode_str})..."))
-            self.env = MuJoCoWarehouseEnv(
-                gui=not self.render_embedded,
-                layout_file=self.current_layout_file,
-                layout_data=self.current_layout_data
-            )
-            if not self.running:
-                if self.env is not None:
-                    self.env.close()
-                    self.env = None
-                return
-
-            if self.render_embedded:
-                self.renderer = mujoco.Renderer(self.env.model, height=self.render_h, width=self.render_w)
-                self.cam = mujoco.MjvCamera()
-                self.opt = mujoco.MjvOption()
-                self.cam.type = mujoco.mjtCamera.mjCAMERA_FREE
-                self.cam.distance = 2.4
-                self.cam.azimuth = 135.0
-                self.cam.elevation = -22.0
-                self.cam.lookat = np.array([0.55, 0.0, 0.35])
-                self.env.step_callback = self._on_env_step
-
-                # Query GPU Hardware Details from OpenGL
-                gpu_str = "NVIDIA GeForce RTX 2050"
-                try:
-                    from OpenGL import GL
-                    r_name = GL.glGetString(GL.GL_RENDERER)
-                    if r_name:
-                        gpu_str = r_name.decode("utf-8", errors="ignore")
-                except Exception:
-                    pass
-                self.ui_queue.put(("GPU_DETECTED", gpu_str))
-
-            self.ui_queue.put(("STATUS", "MuJoCo 3D Simulation Ready"))
-            self.ui_queue.put(("SIM_READY", self._get_env_snapshot()))
-            self.ui_queue.put(("VIEW_MODE_CHANGED", self.render_embedded))
-            self._render_frame()
-
-        except Exception as e:
-            self.ui_queue.put(("ERROR", f"Failed to initialize simulation: {e}"))
-            self.running = False
-
-    def _on_env_step(self, dt: float):
-        """
-        Callback invoked during robot trajectory steps for live smooth rendering at max GPU FPS.
-        Drains camera commands continuously so user can freely orbit, pan, and zoom the camera
-        while the arm is moving and boxes are being shifted.
-        """
-        has_cam_change = False
-        while True:
+    def _init_env(self, layout_data=None, gripper_type=None, *, preserve_state=False, layout_to_save=None,
+                  relocated_sku=None):
+        """Prepare the replacement scene before saving it or closing the active one."""
+        starting = self.env is None
+        stance = DEFAULT_ARM_STANCE if starting else self.env.arm_stance
+        tool = gripper_type or (DEFAULT_GRIPPER if starting else self.env.gripper_type)
+        if layout_data is None and not starting:
+            layout_data = self.env.layout_data
+        new_env = MuJoCoWarehouseEnv(
+            gui=False, layout_file=self.current_layout_file, layout_data=layout_data, arm_stance=stance,
+            gripper_type=tool,
+        )
+        renderer = None
+        try:
+            if preserve_state:
+                new_env.copy_workcell_state(self.env, relocated_sku=relocated_sku)
+            renderer, cam, opt = self._open_view(new_env, self.render_embedded)
+            frame = self._capture_frame(new_env, renderer, cam, opt)
+            if layout_to_save is not None:
+                LayoutManager.save_layout(layout_to_save, self.current_layout_file)
+        except Exception:
             try:
-                cmd, data = self.cmd_queue.get_nowait()
-                if cmd in ("ORBIT_CAM", "PAN_CAM", "ZOOM_CAM", "SET_CAMERA"):
-                    self._handle_command(cmd, data)
-                    has_cam_change = True
-                elif cmd == "STOP":
-                    self.running = False
+                self._close_renderer(renderer)
+            finally:
+                new_env.close()
+            raise
+
+        self._close_view()
+        self.env = new_env
+        self.renderer, self.cam, self.opt = renderer, cam, opt
+        self.env.step_callback = self._on_env_step
+        self.env.dispatch_callback = lambda message: self.ui_queue.put(("DISPATCH_PROGRESS", message))
+        if starting:
+            self._publish_view_mode()
+        self._publish_frame(frame)
+        self._send_telemetry()
+
+    def _publish_view_mode(self):
+        if self.render_embedded:
+            gpu_name = "OpenGL renderer"
+            try:
+                from OpenGL import GL
+                renderer_name = GL.glGetString(GL.GL_RENDERER)
+                if renderer_name:
+                    gpu_name = renderer_name.decode("utf-8", errors="replace")
+            except Exception:
+                pass
+            self.ui_queue.put(("GPU_DETECTED", gpu_name))
+        self.ui_queue.put(("VIEW_MODE_CHANGED", self.render_embedded))
+
+    def _drain_camera_commands(self):
+        """Handle camera gestures without consuming queued simulation actions."""
+        changed = False
+        while self.running:
+            try:
+                cmd, data = self.camera_queue.get_nowait()
             except queue.Empty:
                 break
+            self._handle_command(cmd, data)
+            changed = True
+        return changed
 
-        now = time.time()
-        if has_cam_change or (now - self.last_render_time >= 0.016):
+    def _on_env_step(self, dt: float):
+        """Update the camera and publish live telemetry during multi-step motions."""
+        if not self.running:
+            return
+        has_cam_change = self._drain_camera_commands()
+        now = time.monotonic()
+        if self.render_embedded and (has_cam_change or now - self.last_render_time >= 0.016):
             self.last_render_time = now
             self._render_frame()
-        time.sleep(min(dt * 0.5, 0.008))
+        if now - self.last_telemetry_time >= 0.066:
+            self.last_telemetry_time = now
+            self._send_telemetry()
+        if self.render_embedded and self.is_busy:
+            time.sleep(min(dt * 0.5, 0.008))
+
+    def _capture_frame(self, env, renderer, cam, opt):
+        if renderer is None:
+            return None
+        renderer.update_scene(env.data, camera=cam, scene_option=opt)
+        pixels = renderer.render()
+        if not pixels.any():
+            raise RuntimeError("MuJoCo returned an empty 3D frame")
+        height, width = pixels.shape[:2]
+        header = f"P6 {width} {height} 255\n".encode("ascii")
+        return header + pixels.tobytes()
+
+    def _publish_frame(self, frame):
+        if frame is None:
+            return
+        if self.render_error is not None:
+            self.render_error = None
+            self.ui_queue.put(("VIEW_RECOVERED", None))
+        self.ui_queue.put(("FRAME", frame))
 
     def _render_frame(self):
         """Render offscreen frame and post PPM binary buffer to UI queue."""
-        if not self.render_embedded or self.env is None:
+        if self.renderer is None:
             return
+        replacement = None
         try:
-            if self.renderer is not None:
-                self.renderer.update_scene(self.env.data, camera=self.cam, scene_option=self.opt)
-                pixels = self.renderer.render()
-                ppm = f"P6 {self.render_w} {self.render_h} 255\n".encode("ascii") + pixels.tobytes()
-                self.ui_queue.put(("FRAME", ppm))
-        except Exception:
-            pass
+            size = self.viewport_size
+            previous_size, attempted_at = self._last_resize
+            now = time.monotonic()
+            if (size is not None and size != (self.renderer.width, self.renderer.height)
+                    and size != previous_size and now - attempted_at >= 0.10):
+                self._last_resize = size, now
+                replacement = self._create_renderer(self.env.model, size)
+
+            frame = self._capture_frame(self.env, replacement or self.renderer, self.cam, self.opt)
+            if replacement is not None:
+                self._close_renderer(self.renderer)
+                self.renderer = replacement
+            self._publish_frame(frame)
+        except Exception as exc:
+            self._close_renderer(replacement)
+            error = f"3D viewport error: {exc}"
+            if error != self.render_error:
+                self.render_error = error
+                self.ui_queue.put(("VIEW_ERROR", error))
 
     def _run(self):
         """Main simulation thread loop."""
-        self._init_env()
-        if not self.running:
-            return
-
-        last_telemetry_time = 0.0
-
-        while self.running:
-            # Process all pending commands immediately without accumulating lag
-            has_camera_change = False
-            while True:
-                try:
-                    cmd, data = self.cmd_queue.get_nowait()
+        try:
+            self.ui_queue.put(("STATUS", "Starting MuJoCo 3D Engine..."))
+            self._init_env()
+            self.ui_queue.put(("SIM_READY", self._get_env_snapshot()))
+            while self.running:
+                while self.running:
+                    try:
+                        cmd, data = self.cmd_queue.get_nowait()
+                    except queue.Empty:
+                        break
                     self._handle_command(cmd, data)
-                    if cmd in ("ORBIT_CAM", "PAN_CAM", "ZOOM_CAM", "SET_CAMERA"):
-                        has_camera_change = True
-                except queue.Empty:
+
+                if not self.running:
                     break
 
-            if has_camera_change and self.render_embedded and not self.is_busy:
-                self.last_render_time = time.time()
-                self._render_frame()
-
-            # Step conveyor physics and boxes continuously when idle
-            if self.env is not None and not self.is_busy:
-                try:
-                    self.env.step_simulation(1)
-                except Exception:
-                    pass
-
-                # Render idle viewport frames at maximum GPU refresh rate (60+ FPS)
-                now = time.time()
-                if self.render_embedded and (now - self.last_render_time >= 0.016):
-                    self.last_render_time = now
-                    self._render_frame()
-
-            # Send telemetry to UI at 15 Hz
-            now = time.time()
-            if now - last_telemetry_time > 0.066 and self.env is not None:
-                last_telemetry_time = now
-                self._send_telemetry()
-
-            time.sleep(0.004)
-
-        if self.env is not None:
-            try:
-                self.env.close()
-            except Exception:
-                pass
+                viewer = self.env.viewer
+                if viewer is not None and not viewer.is_running():
+                    self._handle_command("TOGGLE_VIEW_MODE", None)
+                    if not self.render_embedded:
+                        self.env.close()
+                self.env.step_simulation(1)
+                time.sleep(0.006)
+        except Exception as exc:
+            self.running = False
+            self.ui_queue.put(("ERROR", f"Simulation stopped: {exc}"))
+        finally:
+            self.running = False
+            self._close_view()
             self.env = None
-        self.renderer = None
 
     def _handle_command(self, cmd: str, data):
         """Execute action requested by the UI."""
-        if cmd == "STOP":
-            self.running = False
-
-        elif cmd == "PICK_BOX":
+        if cmd == "PICK_BOX":
             box_id = data
             self.is_busy = True
             self.ui_queue.put(("ACTION_START", f"Picking box {box_id}..."))
@@ -303,20 +396,24 @@ class SimEngine:
                 self.is_busy = False
 
         elif cmd == "RELOAD_LAYOUT":
-            layout_dict = data
             self.is_busy = True
-            self.current_layout_data = layout_dict
             self.ui_queue.put(("ACTION_START", "Applying new workcell layout to 3D world..."))
             try:
-                # Save to layout.json on disk so changes persist
-                LayoutManager.save_layout(layout_dict, self.current_layout_file)
-                config.apply_layout(layout_dict)
-                self._init_env()
+                self._init_env(data, layout_to_save=data)
                 self.ui_queue.put(("LAYOUT_APPLIED", self._get_env_snapshot()))
             except Exception as e:
                 self.ui_queue.put(("ERROR", f"Failed applying layout: {e}"))
             finally:
                 self.is_busy = False
+
+        elif cmd == "SET_OBJECT_SHAPE":
+            self._apply_object_shape(*data)
+
+        elif cmd == "SET_OBJECT_POSITION":
+            self._apply_object_position(*data)
+
+        elif cmd in ("SET_ARM_STANCE", "SET_ARM_GRIPPER", "SET_GRIPPER_TYPE", "ALIGN_BOX", "JOG_TOOL"):
+            self._run_arm_command(cmd, data)
 
         elif cmd == "ORBIT_CAM":
             d_az, d_el = data
@@ -338,75 +435,198 @@ class SimEngine:
                 self.cam.distance = max(0.6, min(6.0, self.cam.distance + d_dist))
 
         elif cmd == "TOGGLE_VIEW_MODE":
-            self.render_embedded = not self.render_embedded
-            self._init_env()
+            embedded = not self.render_embedded
+            renderer = None
+            try:
+                renderer, cam, opt = self._open_view(self.env, embedded)
+                frame = self._capture_frame(self.env, renderer, cam, opt)
+            except Exception as exc:
+                self._close_renderer(renderer)
+                if not embedded:
+                    self.env.close()
+                self.ui_queue.put(("ERROR", f"Could not switch views: {exc}"))
+                return
+            if embedded:
+                self.env.close()
+            else:
+                self._close_renderer(self.renderer)
+            self.renderer, self.cam, self.opt = renderer, cam, opt
+            self.render_embedded = embedded
+            self._publish_view_mode()
+            self._publish_frame(frame)
 
         elif cmd == "SET_CAMERA":
-            preset = data
+            pose = self.CAMERA_PRESETS.get(data)
+            if data == "arm":
+                base = self.env.model.body("panda_link0").pos
+                pose = (1.30, 130.0, -13.0, base + (0.12, 0.0, 0.47))
+            if pose is None:
+                return
+            self.camera_preset = data
             if self.cam is not None:
-                if preset == "isometric":
-                    self.cam.distance = 2.4
-                    self.cam.azimuth = 135.0
-                    self.cam.elevation = -22.0
-                    self.cam.lookat = np.array([0.55, 0.0, 0.35])
-                elif preset == "top_down":
-                    self.cam.distance = 2.2
-                    self.cam.azimuth = 90.0
-                    self.cam.elevation = -89.0
-                    self.cam.lookat = np.array([0.55, 0.0, 0.35])
-                elif preset == "conveyor":
-                    self.cam.distance = 1.4
-                    self.cam.azimuth = 180.0
-                    self.cam.elevation = -18.0
-                    self.cam.lookat = np.array([0.55, 0.35, 0.25])
-                elif preset == "front":
-                    self.cam.distance = 2.1
-                    self.cam.azimuth = 90.0
-                    self.cam.elevation = -15.0
-                    self.cam.lookat = np.array([0.55, 0.0, 0.35])
+                self._position_camera(self.cam, pose)
+            elif self.env.viewer is not None:
+                with self.env.viewer.lock():
+                    self._position_camera(self.env.viewer.cam, pose)
 
-            if self.env is not None and hasattr(self.env, "viewer") and self.env.viewer:
-                cam = self.env.viewer.cam
-                if preset == "isometric":
-                    cam.distance = 2.4
-                    cam.azimuth = 135
-                    cam.elevation = -22
-                    cam.lookat = [0.55, 0.0, 0.35]
-                elif preset == "top_down":
-                    cam.distance = 2.2
-                    cam.azimuth = 90
-                    cam.elevation = -89
-                    cam.lookat = [0.55, 0.0, 0.35]
-                elif preset == "conveyor":
-                    cam.distance = 1.4
-                    cam.azimuth = 180
-                    cam.elevation = -18
-                    cam.lookat = [0.55, 0.35, 0.25]
-                elif preset == "front":
-                    cam.distance = 2.1
-                    cam.azimuth = 90
-                    cam.elevation = -15
-                    cam.lookat = [0.55, 0.0, 0.35]
+    def _run_arm_command(self, command, data):
+        self.is_busy = True
+        gripper = self.env.gripper
+        close_label = gripper.controls[0]
+        labels = {
+            "SET_ARM_STANCE": f"Moving to {data} stance",
+            "SET_ARM_GRIPPER": "Releasing grip" if data else f"Gripping with {gripper.label.lower()}",
+            "SET_GRIPPER_TYPE": "Changing gripper",
+            "ALIGN_BOX": f"Finding a clear grasp path to {data}",
+            "JOG_TOOL": "Moving tool",
+        }
+        self.ui_queue.put(("ACTION_START", labels[command]))
+        try:
+            if command == "SET_ARM_STANCE":
+                self.env.set_arm_stance(data)
+                message = f"Arm in {data.lower()} stance"
+            elif command == "SET_GRIPPER_TYPE":
+                if data != self.env.gripper_type:
+                    self._init_env(gripper_type=data, preserve_state=True)
+                message = f"{self.env.gripper.label} fitted"
+            elif command == "ALIGN_BOX":
+                self.env.approach_box(data)
+                message = f"Aligned with {data}. Use {close_label} to grip it."
+            elif command == "JOG_TOOL":
+                self.env.jog_tool(data)
+                message = "Tool moved"
+            else:
+                sku = self.env.set_gripper_open(data)
+                if sku is None:
+                    if data:
+                        message = "Gripper ready"
+                    elif gripper.magnetic:
+                        message = "Magnet on. Waiting for a nearby iron block or steel puck."
+                    elif gripper.face_radius:
+                        message = "Vacuum on. Waiting for a seal."
+                    else:
+                        message = f"The {gripper.label.lower()} could not grip an item here"
+                elif self.env.box_status[sku] == "DISPATCHED":
+                    message = f"Placed {sku} on the conveyor"
+                else:
+                    message = f"Released {sku}" if data else f"Gripping {sku}"
+        except MotionBlocked as exc:
+            message = str(exc)
+        except Exception as exc:
+            self.ui_queue.put(("ERROR", f"Arm movement failed: {exc}"))
+            return
+        finally:
+            self.is_busy = False
+            self._send_telemetry()
+        self.ui_queue.put(("ARM_COMPLETE", {"message": message, "snapshot": self._get_env_snapshot()}))
+
+    def _apply_object_shape(self, sku, shape):
+        self.is_busy = True
+        self.ui_queue.put(("ACTION_START", f"Changing shape of {sku}"))
+        changed = False
+        try:
+            shape = LayoutManager.item_shape_id(shape)
+            if shape not in ITEM_SHAPES:
+                raise ValueError(f"Unknown object shape {shape!r}.")
+            if self.env.get_box_shelf(sku) is None:
+                raise MotionBlocked(f"{sku} must be on a shelf to change its shape.")
+
+            live_layout = copy.deepcopy(self.env.layout_data)
+            item = next(item for item in live_layout["boxes"] if item["sku"] == sku)
+            LayoutManager.set_item_shape(item, shape)
+
+            # The saved layout may also contain changes from Save to Disk that are not live yet.
+            saved_layout = LayoutManager.load_layout(self.current_layout_file)
+            saved_item = next((item for item in saved_layout.get("boxes", []) if item["sku"] == sku), None)
+            if saved_item is not None:
+                LayoutManager.set_item_shape(saved_item, shape)
+            self._init_env(live_layout, preserve_state=True, layout_to_save=saved_layout if saved_item else None)
+            changed = True
+            message = f"{sku} shape changed to {ITEM_SHAPES[shape].label.lower()}"
+            if saved_item is None:
+                message += " in the live workcell"
+        except Exception as exc:
+            message = f"Could not change shape. {exc}"
+        finally:
+            self.is_busy = False
+        self.ui_queue.put(("OBJECT_SHAPE_COMPLETE", {
+            "changed": changed, "sku": sku, "shape": shape, "message": message, "snapshot": self._get_env_snapshot(),
+        }))
+
+    def _apply_object_position(self, sku, placement, draft):
+        self.is_busy = True
+        self.ui_queue.put(("ACTION_START", f"Changing position of {sku}"))
+        draft_position = None
+        try:
+            if self.env.box_status.get(sku) != "ON_SHELF" or self.env.get_gripped_sku() is not None:
+                raise MotionBlocked("Choose an available object and release any held item first.")
+            if self.env.get_box_shelf(sku) is None and self.env.get_box_position(sku)[2] >= GROUND_BOX_HEIGHT:
+                raise MotionBlocked(f"{sku} must be on a rack or on the floor to change its position.")
+
+            live_objects = {}
+            for item_sku, body in self.env.box_bodies.items():
+                shape = ITEM_SHAPES[self.env.item_shapes[item_sku]]
+                frame = self.env.data.xmat[body].reshape(3, 3)
+                live_objects[item_sku] = (self.env.get_box_position(item_sku),
+                                          [shape.support_radius(axis) for axis in frame])
+            live_layout = copy.deepcopy(self.env.layout_data)
+            target = LayoutManager.set_item_position(live_layout, sku, placement, live_objects=live_objects)
+
+            # Apply the same level to each layout using its own rack coordinates.
+            saved = LayoutManager.load_layout(self.current_layout_file)
+            save = any(item["sku"] == sku for item in saved.get("boxes", []))
+            if save:
+                LayoutManager.set_item_position(saved, sku, placement, preferred_xy=target[:2])
+            if any(item["sku"] == sku for item in draft.get("boxes", [])):
+                draft_position = LayoutManager.set_item_position(draft, sku, placement, preferred_xy=target[:2])
+            self._init_env(live_layout, preserve_state=True, layout_to_save=saved if save else None,
+                           relocated_sku=sku)
+            message = f"Moved {sku} to {placement.lower()}"
+        except Exception as exc:
+            draft_position = None
+            message = f"Could not move {sku}. {exc}"
+        finally:
+            self.is_busy = False
+        self.ui_queue.put(("OBJECT_POSITION_COMPLETE", {
+            "sku": sku, "position": draft_position, "message": message, "snapshot": self._get_env_snapshot(),
+        }))
 
     def _get_env_snapshot(self) -> Dict:
         """Capture summary state of boxes and objects in MuJoCo."""
         if self.env is None:
             return {}
         boxes = []
+        held_sku = self.env.get_gripped_sku()
+        racks = self.env.layout_data.get("shelves", [])
         for b in self.env.layout_data.get("boxes", []):
             sku = b["sku"]
             is_on_conveyor = (self.env.box_status.get(sku) == "DISPATCHED")
-            cur_pos = self.env.get_box_position(sku) if hasattr(self.env, "get_box_position") else b.get("spawn_position", [0, 0, 0])
-            is_on_ground = (cur_pos[2] < 0.15) and not is_on_conveyor
+            cur_pos = self.env.get_box_position(sku)
+            held = sku == held_sku
+            is_on_ground = not held and not is_on_conveyor and float(cur_pos[2]) < GROUND_BOX_HEIGHT
+            shelf_index = self.env.get_box_shelf(sku)
+            rack_index = LayoutManager.nearest_shelf(racks, cur_pos) if is_on_ground else shelf_index
+            rack = racks[rack_index] if rack_index is not None else None
+            surfaces = LayoutManager.placement_surfaces(rack) if rack is not None else {}
+            placement = ""
+            if surfaces:
+                bottom = cur_pos[2] - ITEM_SHAPES[self.env.item_shapes[sku]].half_extents[2]
+                placement = min(surfaces, key=lambda label: abs(surfaces[label] - bottom))
             boxes.append({
                 "body_id": sku,
                 "sku": sku,
-                "name": b["name"],
+                "name": b.get("name", sku),
                 "category": b.get("category", 0),
+                "shape": self.env.item_shapes[sku],
+                "shelf": racks[shelf_index].get("name", f"Shelf {shelf_index + 1}") if shelf_index is not None else None,
+                "rack": rack.get("name", f"Shelf {rack_index + 1}") if rack is not None else None,
+                "placement": placement,
+                "placement_options": tuple(surfaces),
                 "on_conveyor": is_on_conveyor,
                 "on_ground": is_on_ground,
+                "held": held,
                 "position": [round(float(v), 3) for v in cur_pos],
-                "on_shelf": not is_on_conveyor and not is_on_ground
+                "on_shelf": not held and not is_on_conveyor and not is_on_ground
             })
         return {
             "boxes": boxes,
@@ -419,30 +639,20 @@ class SimEngine:
         """Send joint angles and end effector position to UI."""
         if self.env is None:
             return
-        try:
-            if hasattr(self.env, "get_joint_positions"):
-                joints = self.env.get_joint_positions()
-                ee_pos = self.env.get_end_effector_pos()
-                self.ui_queue.put(("TELEMETRY", {
-                    "joints": [round(float(j), 3) for j in joints[:7]],
-                    "ee_pos": [round(float(p), 3) for p in ee_pos],
-                    "is_open": True,
-                    "is_closed": False,
-                    "is_busy": self.is_busy
-                }))
-            else:
-                joints = self.env.robot.get_joint_positions()
-                ee_pos, ee_quat = self.env.robot.get_end_effector_pose()
-                grip = self.env.robot.get_gripper_state()
-                self.ui_queue.put(("TELEMETRY", {
-                    "joints": [round(float(j), 3) for j in joints[:7]],
-                    "ee_pos": [round(float(p), 3) for p in ee_pos],
-                    "is_open": grip.get("is_open", True),
-                    "is_closed": grip.get("is_closed", False),
-                    "is_busy": self.is_busy
-                }))
-        except Exception:
-            pass
+        gap = self.env.get_gripper_gap()
+        face_grip = self.env.face_grip
+        self.ui_queue.put(("TELEMETRY", {
+            "joints": self.env.get_joint_positions().tolist(),
+            "joint_limits": self.env.joint_limits.tolist(),
+            "ee_pos": self.env.get_end_effector_pos().tolist(),
+            "jaw_gap_mm": None if gap is None else gap * 1000,
+            "gripper_type": self.env.gripper_type,
+            "held_sku": self.env.get_gripped_sku(),
+            "gripper_enabled": face_grip.enabled if face_grip is not None else False,
+            "vacuum_kpa": face_grip.pressure / 1000.0 if face_grip is not None else 0.0,
+            "stance": self.env.arm_stance,
+            "is_busy": self.is_busy,
+        }))
 
 
 # ---------------------------------------------------------------------------
@@ -454,22 +664,21 @@ class RoboWarehouseApp:
     Main desktop game and workcell studio window.
     """
 
-    def __init__(self, root: tk.Tk):
+    def __init__(self, root: tk.Tk, layout_file: str = DEFAULT_LAYOUT_FILE):
         self.root = root
-        self.root.title("RoboWarehouse Studio - Franka Digital Twin & Game")
+        self.root.title("RoboWarehouse Studio - Workcell Simulator")
         self.root.geometry("1360x840")
         self.root.minsize(1080, 680)
 
         # Game State
         self.score = 0
-        self.orders_fulfilled = 0
         self.combo = 1
         self.box_data: List[Dict] = []
         self.box_widgets: Dict[int, Dict] = {}
 
         # Workcell Builder State
-        self.layout_mgr = LayoutManager()
-        self.current_layout = self.layout_mgr.load_layout()
+        self.layout_file = layout_file
+        self.current_layout = LayoutManager.load_layout(self.layout_file)
         self.canvas_scale = 220.0  # pixels per meter
         self.canvas_origin_x = 280
         self.canvas_origin_y = 230
@@ -481,19 +690,17 @@ class RoboWarehouseApp:
         self._map_boxes_to_shelves()
 
         # Viewport Mouse Interaction State
-        self._vp_is_orbiting = False
-        self._vp_is_panning = False
-        self._vp_drag_start_x = None
-        self._vp_drag_start_y = None
-        self._vp_pan_start_x = None
-        self._vp_pan_start_y = None
+        self._embedded_view = True
+        self._vp_drag = None
         self.sim_photo = None
 
         # Rolling Live FPS & GPU Stats
         self._fps_count = 0
-        self._fps_last_time = time.time()
-        self._current_fps = 60.0
-        self.gpu_name = "NVIDIA GeForce RTX 2050"
+        self._fps_last_time = time.monotonic()
+        self._sim_ready = False
+        self._sim_busy = False
+        self._arm_stance = DEFAULT_ARM_STANCE
+        self._gripper_type = DEFAULT_GRIPPER
 
         # UI Communication Queue
         self.ui_queue = queue.Queue()
@@ -504,85 +711,115 @@ class RoboWarehouseApp:
         self._build_ui()
 
         # Start background simulation engine
-        self.sim.start()
+        self.sim.start(self.layout_file)
 
         # Start UI event polling loop at 60 Hz
-        self.root.after(16, self._poll_engine)
+        self._poll_timer_id = self.root.after(16, self._poll_engine)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
     def _setup_theme(self):
-        """Configure modern dark industrial color scheme."""
+        """Apply the workcell theme to classic Tk and themed controls."""
         self.colors = {
-            "bg": "#0b0e14",
-            "sidebar": "#121620",
-            "card": "#1a202c",
-            "card_hover": "#222a3a",
-            "card_border": "#283347",
-            "accent": "#2563eb",
-            "accent_light": "#38bdf8",
-            "accent_hover": "#1d4ed8",
-            "green": "#10b981",
-            "green_bg": "#064e3b",
-            "amber": "#f59e0b",
-            "amber_bg": "#78350f",
-            "red": "#ef4444",
-            "red_bg": "#7f1d1d",
-            "purple": "#8b5cf6",
-            "purple_hover": "#7c3aed",
-            "text": "#f8fafc",
-            "text_muted": "#94a3b8",
-            "text_dim": "#64748b",
-            "grid": "#151a26",
-            "grid_primary": "#20283b"
+            "bg": "#101619",
+            "sidebar": "#171F23",
+            "card": "#1D282D",
+            "card_hover": "#29383E",
+            "card_border": "#35454C",
+            "inset": "#121A1E",
+            "accent": "#126C63",
+            "accent_light": "#83D9CE",
+            "accent_hover": "#0F7A6D",
+            "accent_bg": "#1A3536",
+            "green": "#93D9AB",
+            "green_bg": "#20372C",
+            "amber": "#EBC082",
+            "amber_bg": "#423223",
+            "red": "#F4A39D",
+            "red_bg": "#46282A",
+            "red_hover": "#813B3B",
+            "text": "#EDF3F4",
+            "text_muted": "#B6C5C9",
+            "text_dim": "#94A7AD",
+            "grid": "#1D282E",
+            "grid_primary": "#2F4148",
         }
-        self.root.configure(bg=self.colors["bg"])
+        colors = self.colors
+        self.root.configure(bg=colors["bg"])
+        for pattern, value in (
+            ("*Button.disabledForeground", colors["text_dim"]),
+            ("*Button.highlightColor", colors["accent_light"]),
+            ("*Entry.selectBackground", colors["accent"]),
+            ("*TCombobox*Listbox.background", colors["inset"]),
+            ("*TCombobox*Listbox.foreground", colors["text"]),
+            ("*TCombobox*Listbox.selectBackground", colors["accent"]),
+            ("*TCombobox*Listbox.selectForeground", colors["text"]),
+        ):
+            self.root.option_add(pattern, value, "widgetDefault")
 
-        style = ttk.Style()
+        style = ttk.Style(self.root)
         style.theme_use("clam")
 
-        # Configure tabs
-        style.configure("TNotebook", background=self.colors["bg"], borderwidth=0)
+        style.configure("TNotebook", background=colors["bg"], borderwidth=0,
+                        bordercolor=colors["card_border"], lightcolor=colors["bg"],
+                        darkcolor=colors["bg"], tabmargins=(0, 0, 0, 3))
         style.configure("TNotebook.Tab",
-                        background=self.colors["sidebar"],
-                        foreground=self.colors["text_muted"],
-                        padding=[18, 9],
+                        background=colors["sidebar"], foreground=colors["text_muted"],
+                        bordercolor=colors["bg"], lightcolor=colors["sidebar"], darkcolor=colors["sidebar"],
+                        padding=(9, 10),
                         font=("Segoe UI", 9, "bold"),
                         borderwidth=0)
         style.map("TNotebook.Tab",
-                  background=[("selected", self.colors["card"])],
-                  foreground=[("selected", self.colors["accent_light"])])
+                  background=[("selected", colors["accent_bg"]), ("active", colors["card_hover"])],
+                  foreground=[("selected", colors["accent_light"]), ("active", colors["text"])],
+                  lightcolor=[("selected", colors["accent_light"])],
+                  darkcolor=[("selected", colors["accent_bg"])])
 
         style.configure("TProgressbar",
-                        background=self.colors["accent_light"],
-                        troughcolor=self.colors["sidebar"],
-                        borderwidth=0)
+                        background=colors["accent_light"], troughcolor=colors["inset"],
+                        lightcolor=colors["accent_light"], darkcolor=colors["accent_light"],
+                        bordercolor=colors["inset"], borderwidth=0, thickness=5)
+
+        style.configure("TCombobox", padding=(6, 3), fieldbackground=colors["inset"],
+                        background=colors["card_hover"], foreground=colors["text"],
+                        arrowcolor=colors["text_muted"], bordercolor=colors["card_border"],
+                        lightcolor=colors["card_border"], darkcolor=colors["card_border"],
+                        selectbackground=colors["accent"], selectforeground=colors["text"])
+        style.map("TCombobox",
+                  fieldbackground=[("disabled", colors["sidebar"]), ("readonly", colors["inset"])],
+                  foreground=[("disabled", colors["text_dim"])],
+                  bordercolor=[("focus", colors["accent_light"])])
+        style.configure("Vertical.TScrollbar", background=colors["card_hover"],
+                        troughcolor=colors["inset"], arrowcolor=colors["text_muted"],
+                        bordercolor=colors["inset"], lightcolor=colors["card_hover"],
+                        darkcolor=colors["card_hover"])
+        style.map("Vertical.TScrollbar", background=[("active", colors["card_border"])])
 
     def _build_ui(self):
         """Construct application layout with header, split viewport + studio pane, and status bar."""
         # Top Header Bar
-        header = tk.Frame(self.root, bg=self.colors["sidebar"], height=60, padx=18, pady=10)
+        header = tk.Frame(self.root, bg=self.colors["sidebar"], height=60, padx=18, pady=10,
+                          highlightthickness=1, highlightbackground=self.colors["card_border"])
         header.pack(fill=tk.X, side=tk.TOP)
 
         title_frame = tk.Frame(header, bg=self.colors["sidebar"])
         title_frame.pack(side=tk.LEFT)
 
-        logo_lbl = tk.Label(title_frame, text="⚡", font=("Segoe UI", 15, "bold"),
-                            bg=self.colors["sidebar"], fg=self.colors["accent_light"])
-        logo_lbl.pack(side=tk.LEFT, padx=(0, 6))
+        logo = tk.Frame(title_frame, bg=self.colors["accent_light"], width=3, height=24)
+        logo.pack(side=tk.LEFT, padx=(0, 10))
 
         title_lbl = tk.Label(title_frame,
-                             text="ROBOWAREHOUSE",
-                             font=("Segoe UI", 13, "bold"),
+                             text="RoboWarehouse Studio",
+                             font=("Segoe UI", 15, "bold"),
                              bg=self.colors["sidebar"],
-                             fg="#ffffff")
+                             fg=self.colors["text"])
         title_lbl.pack(side=tk.LEFT)
 
-        badge_pro = tk.Label(title_frame, text=" PRO v2.4 ", font=("Segoe UI", 8, "bold"),
-                             bg=self.colors["accent"], fg="#ffffff", padx=4, pady=1)
+        badge_pro = tk.Label(title_frame, text="v2.4", font=("Consolas", 8),
+                             bg=self.colors["card"], fg=self.colors["text_dim"], padx=6, pady=3)
         badge_pro.pack(side=tk.LEFT, padx=8)
 
         subtitle_lbl = tk.Label(title_frame,
-                                text="|  Franka Panda 7-DOF Digital Twin & Interactive Workcell",
+                                text=ARM_MODEL,
                                 font=("Segoe UI", 9),
                                 bg=self.colors["sidebar"],
                                 fg=self.colors["text_muted"])
@@ -594,11 +831,11 @@ class RoboWarehouseApp:
 
         # Emergency Stop Button (Safety Halt)
         self.btn_estop = tk.Button(right_hdr,
-                                   text="🛑 E-STOP",
+                                   text="E-STOP",
                                    font=("Segoe UI", 8, "bold"),
                                    bg=self.colors["red_bg"],
-                                   fg="#fca5a5",
-                                   activebackground=self.colors["red"],
+                                   fg=self.colors["red"],
+                                   activebackground=self.colors["red_hover"],
                                    activeforeground="#ffffff",
                                    relief=tk.FLAT,
                                    padx=10, pady=4,
@@ -608,7 +845,7 @@ class RoboWarehouseApp:
 
         # Pop-out / Embedded View Mode Toggle Button
         self.btn_view_mode = tk.Button(right_hdr,
-                                       text="🗖 Pop Out 3D",
+                                       text="Pop out 3D",
                                        font=("Segoe UI", 8, "bold"),
                                        bg=self.colors["card"],
                                        fg=self.colors["text"],
@@ -621,25 +858,25 @@ class RoboWarehouseApp:
 
         # Dedicated MuJoCo Physics & GPU Pill
         self.engine_pill = tk.Label(right_hdr,
-                                    text="⚡ MuJoCo PBR (RTX 2050)",
+                                    text="MuJoCo",
                                     font=("Segoe UI", 8, "bold"),
-                                    bg=self.colors["green_bg"],
-                                    fg=self.colors["green"],
+                                    bg=self.colors["card"],
+                                    fg=self.colors["text_muted"],
                                     padx=10, pady=4)
         self.engine_pill.pack(side=tk.RIGHT, padx=4)
 
         # Status Pill
         self.status_pill = tk.Label(right_hdr,
-                                    text="● SYSTEM READY",
+                                    text="Starting",
                                     font=("Segoe UI", 8, "bold"),
-                                    bg="#1e293b",
-                                    fg="#38bdf8",
+                                    bg=self.colors["accent_bg"],
+                                    fg=self.colors["accent_light"],
                                     padx=10, pady=4)
         self.status_pill.pack(side=tk.RIGHT, padx=4)
 
         # Main Split Body: Left 3D Viewport Pane, Right Studio Tools Pane
         self.paned_window = tk.PanedWindow(self.root, orient=tk.HORIZONTAL, bg=self.colors["bg"],
-                                           sashrelief=tk.FLAT, sashwidth=6)
+                                           sashrelief=tk.FLAT, sashwidth=6, sashcursor="sb_h_double_arrow")
         self.paned_window.pack(fill=tk.BOTH, expand=True, padx=8, pady=(4, 6))
 
         # LEFT PANE: 3D Viewport Panel
@@ -649,7 +886,7 @@ class RoboWarehouseApp:
 
         # RIGHT PANE: Studio Tools Notebook Panel
         self.studio_pane = tk.Frame(self.paned_window, bg=self.colors["bg"])
-        self.paned_window.add(self.studio_pane, width=780, minsize=500)
+        self.paned_window.add(self.studio_pane, width=780, minsize=1)
 
         # Construct Left and Right Panes
         self._build_3d_viewport(self.viewport_pane)
@@ -660,32 +897,36 @@ class RoboWarehouseApp:
 
         self.tab_game = tk.Frame(self.notebook, bg=self.colors["bg"])
         self.tab_builder = tk.Frame(self.notebook, bg=self.colors["bg"])
+        self.tab_objects = tk.Frame(self.notebook, bg=self.colors["bg"])
         self.tab_hardware = tk.Frame(self.notebook, bg=self.colors["bg"])
         self.tab_telemetry = tk.Frame(self.notebook, bg=self.colors["bg"])
 
-        self.notebook.add(self.tab_game, text=" 🎮 Fulfillment Dispatch ")
-        self.notebook.add(self.tab_builder, text=" 🏗️ Workcell Layout Studio ")
-        self.notebook.add(self.tab_hardware, text=" 🦾 Hardware Deployment (FCI) ")
-        self.notebook.add(self.tab_telemetry, text=" 📊 7-DOF Telemetry ")
+        self.notebook.add(self.tab_game, text="Dispatch")
+        self.notebook.add(self.tab_builder, text="Workcell Layout Studio")
+        self.notebook.add(self.tab_objects, text="Tools & Objects")
+        self.notebook.add(self.tab_hardware, text="Hardware")
+        self.notebook.add(self.tab_telemetry, text="Arm & Telemetry")
 
         self._build_game_tab()
         self._build_builder_tab()
+        self._build_objects_tab()
         self._build_hardware_tab()
         self._build_telemetry_tab()
 
         # Bottom Status Bar
-        self.bottom_bar = tk.Frame(self.root, bg=self.colors["sidebar"], height=28, padx=14, pady=4)
+        self.bottom_bar = tk.Frame(self.root, bg=self.colors["sidebar"], height=28, padx=14, pady=4,
+                                   highlightthickness=1, highlightbackground=self.colors["card_border"])
         self.bottom_bar.pack(fill=tk.X, side=tk.BOTTOM)
 
         self.lbl_status = tk.Label(self.bottom_bar,
-                                   text="System initialized. MuJoCo PBR physics active.",
+                                   text="Starting simulation…",
                                    font=("Segoe UI", 9),
                                    bg=self.colors["sidebar"],
                                    fg=self.colors["text_muted"])
         self.lbl_status.pack(side=tk.LEFT)
 
         self.lbl_busy = tk.Label(self.bottom_bar,
-                                 text="[IDLE]",
+                                 text="Starting",
                                  font=("Segoe UI", 9, "bold"),
                                  bg=self.colors["sidebar"],
                                  fg=self.colors["green"])
@@ -703,23 +944,20 @@ class RoboWarehouseApp:
         vp_head = tk.Frame(parent, bg=self.colors["card"], padx=12, pady=8)
         vp_head.pack(fill=tk.X)
 
-        vp_title = tk.Label(vp_head, text="🎥 3D DIGITAL TWIN VIEWPORT",
-                            font=("Segoe UI", 10, "bold"), bg=self.colors["card"], fg=self.colors["accent_light"])
+        vp_title = tk.Label(vp_head, text="3D workcell",
+                            font=("Segoe UI", 12, "bold"), bg=self.colors["card"], fg=self.colors["text"])
         vp_title.pack(side=tk.LEFT)
 
-        self.lbl_fps = tk.Label(vp_head, text="● 60 FPS (RTX 2050)", font=("Segoe UI", 8, "bold"),
-                                bg=self.colors["green_bg"], fg=self.colors["green"], padx=8, pady=2)
-        self.lbl_fps.pack(side=tk.LEFT, padx=10)
+        self.lbl_fps = tk.Label(vp_head, text="Starting MuJoCo", font=("Segoe UI", 8, "bold"),
+                                bg=self.colors["sidebar"], fg=self.colors["text_muted"], padx=8, pady=2)
+        self.lbl_fps.pack(side=tk.RIGHT)
 
-        # Quick Camera Presets in Viewport Header
-        cam_bar = tk.Frame(vp_head, bg=self.colors["card"])
-        cam_bar.pack(side=tk.RIGHT)
-
-        tk.Label(cam_bar, text="View: ", font=("Segoe UI", 8), bg=self.colors["card"], fg=self.colors["text_muted"]).pack(side=tk.LEFT, padx=(0, 2))
+        cam_bar = tk.Frame(parent, bg=self.colors["card"], padx=10)
+        cam_bar.pack(fill=tk.X, pady=(0, 4))
 
         self.cam_preset_btns = {}
-        for label, preset in [("Isometric", "isometric"), ("Conveyor", "conveyor"),
-                              ("Front", "front"), ("Top", "top_down")]:
+        for label, preset in [("Workcell", "isometric"), ("Arm", "arm"), ("Top", "top_down"),
+                              ("Front", "front"), ("Conveyor", "conveyor")]:
             btn = tk.Button(cam_bar, text=label, font=("Segoe UI", 8, "bold"),
                             bg=self.colors["sidebar"], fg=self.colors["text_muted"],
                             activebackground=self.colors["accent"], activeforeground="#ffffff",
@@ -728,49 +966,115 @@ class RoboWarehouseApp:
             btn.pack(side=tk.LEFT, padx=2)
             self.cam_preset_btns[preset] = btn
 
-        if "isometric" in self.cam_preset_btns:
-            self.cam_preset_btns["isometric"].config(bg=self.colors["accent"], fg="#ffffff")
+        self.cam_preset_btns["isometric"].config(bg=self.colors["accent"], fg="#ffffff")
+        self._build_arm_controls(parent)
 
         # Main 3D Display Frame / Label
-        self.viewport_container = tk.Frame(parent, bg="#080a0f", highlightbackground=self.colors["card_border"], highlightthickness=1)
+        self.viewport_container = tk.Frame(parent, bg=self.colors["inset"],
+                                           highlightbackground=self.colors["card_border"], highlightthickness=1)
         self.viewport_container.pack(fill=tk.BOTH, expand=True, padx=6, pady=4)
+        self.viewport_container.pack_propagate(False)
 
         self.viewport_label = tk.Label(
             self.viewport_container,
-            bg="#080a0f",
-            text="Initializing 3D Digital Twin Simulation (MuJoCo PBR)...",
+            bg=self.colors["inset"],
+            text="Starting MuJoCo…",
             font=("Segoe UI", 10),
             fg=self.colors["text_muted"],
-            cursor="fleur"
+            cursor="arrow",
+            borderwidth=0,
+            padx=0,
+            pady=0,
         )
         self.viewport_label.pack(fill=tk.BOTH, expand=True)
+        self.viewport_label.bind("<Configure>", lambda event: self.sim.set_viewport_size(event.width, event.height))
 
         # Mouse Bindings for Camera Controls on 3D Viewport
         self.viewport_label.bind("<Button-1>", self._on_vp_press)
-        self.viewport_label.bind("<B1-Motion>", self._on_vp_orbit)
         self.viewport_label.bind("<ButtonRelease-1>", self._on_vp_release)
-        self.viewport_label.bind("<Button-3>", self._on_vp_pan_press)
-        self.viewport_label.bind("<B3-Motion>", self._on_vp_pan)
-        self.viewport_label.bind("<ButtonRelease-3>", self._on_vp_pan_release)
+        self.viewport_label.bind("<Button-3>", self._on_vp_press)
+        self.viewport_label.bind("<ButtonRelease-3>", self._on_vp_release)
+        self.viewport_label.bind("<B1-Motion>", self._on_vp_motion)
+        self.viewport_label.bind("<B3-Motion>", self._on_vp_motion)
+        self.viewport_label.bind("<Motion>", lambda _event: self._end_vp_drag())
         self.viewport_label.bind("<MouseWheel>", self._on_vp_zoom)
-        self.viewport_label.bind("<Leave>", self._on_vp_leave)
-        self.viewport_container.bind("<Leave>", self._on_vp_leave)
+        self.viewport_label.bind("<Unmap>", lambda _event: self._end_vp_drag())
 
-        # Bottom HUD Controls Guide & Robot State
-        hud_bar = tk.Frame(parent, bg=self.colors["card"], padx=12, pady=6)
-        hud_bar.pack(fill=tk.X, side=tk.BOTTOM)
+    def _build_arm_controls(self, parent):
+        panel = tk.Frame(parent, bg=self.colors["sidebar"], padx=10, pady=8,
+                         highlightthickness=1, highlightbackground=self.colors["card_border"])
+        panel.pack(side=tk.BOTTOM, fill=tk.X, padx=6, pady=(3, 6))
 
-        guide_lbl = tk.Label(hud_bar, text="🖱️ Orbit: Left Drag  |  Pan: Right Drag  |  Zoom: Scroll",
-                             font=("Segoe UI", 8), bg=self.colors["card"], fg=self.colors["text_dim"])
-        guide_lbl.pack(side=tk.LEFT)
+        heading = tk.Frame(panel, bg=self.colors["sidebar"])
+        heading.pack(fill=tk.X)
+        tk.Label(heading, text="Arm controls", font=("Segoe UI", 10, "bold"),
+                 bg=self.colors["sidebar"], fg=self.colors["text"]).pack(side=tk.LEFT)
+        self.lbl_arm_state = tk.Label(heading, text="Waiting for simulation", font=("Segoe UI", 8, "bold"),
+                                      bg=self.colors["sidebar"], fg=self.colors["text_muted"])
+        self.lbl_arm_state.pack(side=tk.RIGHT)
 
-        self.lbl_vp_ee = tk.Label(hud_bar, text="EE: [0.55, 0.00, 0.35] m",
-                                  font=("Consolas", 8, "bold"), bg=self.colors["card"], fg=self.colors["accent_light"])
-        self.lbl_vp_ee.pack(side=tk.RIGHT, padx=6)
+        controls = tk.Frame(panel, bg=self.colors["sidebar"])
+        controls.pack(fill=tk.X, pady=6)
+        self.stance_buttons = {}
+        for stance in ARM_STANCES:
+            button = tk.Button(controls, text=stance, relief=tk.FLAT, padx=8, pady=4, state=tk.DISABLED,
+                               font=("Segoe UI", 8, "bold"), bg=self.colors["card"], fg=self.colors["text"],
+                               activebackground=self.colors["accent"], activeforeground=self.colors["text"],
+                               command=lambda name=stance: self._send_arm_command("SET_ARM_STANCE", name))
+            button.pack(side=tk.LEFT, padx=(0, 4))
+            self.stance_buttons[stance] = button
 
-        self.lbl_vp_grip = tk.Label(hud_bar, text="Gripper: OPEN (40mm)",
-                                    font=("Consolas", 8, "bold"), bg=self.colors["card"], fg=self.colors["green"])
-        self.lbl_vp_grip.pack(side=tk.RIGHT, padx=6)
+        self.gripper_buttons = []
+        for text, opened in (("Close", False), ("Open", True)):
+            button = tk.Button(controls, text=text, relief=tk.FLAT, padx=8, pady=4, state=tk.DISABLED,
+                               font=("Segoe UI", 8), bg=self.colors["card"], fg=self.colors["text"],
+                               activebackground=self.colors["card_border"], activeforeground=self.colors["text"],
+                               command=lambda value=opened: self._send_arm_command("SET_ARM_GRIPPER", value))
+            button.pack(side=tk.RIGHT, padx=(3, 0))
+            self.gripper_buttons.append(button)
+        tk.Label(controls, text="Gripper", font=("Segoe UI", 8), bg=self.colors["sidebar"],
+                 fg=self.colors["text_muted"]).pack(side=tk.RIGHT, padx=(4, 3))
+
+        readouts = tk.Frame(panel, bg=self.colors["sidebar"])
+        readouts.pack(fill=tk.X)
+        self.lbl_vp_ee = tk.Label(readouts, text="Tool tip  —", font=("Consolas", 8),
+                                  bg=self.colors["sidebar"], fg=self.colors["accent_light"])
+        self.lbl_vp_ee.pack(side=tk.LEFT)
+        self.lbl_vp_grip = tk.Label(readouts, text="Jaw gap  —", font=("Consolas", 8),
+                                    bg=self.colors["sidebar"], fg=self.colors["text_muted"])
+        self.lbl_vp_grip.pack(side=tk.RIGHT)
+
+    def _send_arm_command(self, command, data):
+        if self._sim_ready and not self._sim_busy:
+            self._set_sim_busy(True)
+            self.sim.send_command(command, data)
+
+    def _set_sim_busy(self, busy):
+        self._sim_busy = busy
+        self.lbl_busy.config(text="Moving or applying…" if busy else "Idle",
+                             fg=self.colors["amber"] if busy else self.colors["green"])
+        state = tk.NORMAL if self._sim_ready and not busy else tk.DISABLED
+        for button in (*self.stance_buttons.values(), *self.gripper_buttons):
+            button.config(state=state)
+        for button in self.jog_buttons:
+            button.config(state=state)
+        self.btn_align_box.config(state=state if self.manual_box_picker.get() else tk.DISABLED)
+        self.gripper_picker.config(state="readonly" if state == tk.NORMAL else tk.DISABLED)
+        if not busy:
+            self.gripper_picker.set(GRIPPERS[self._gripper_type].label)
+        self._update_shape_controls()
+        self.btn_apply_layout.config(state=state)
+        self._update_arm_state()
+
+    def _update_arm_state(self):
+        if not self._sim_ready:
+            self.lbl_arm_state.config(text="Simulation unavailable", fg=self.colors["text_muted"])
+            return
+        status = "Working" if self._sim_busy else "Idle"
+        color = self.colors["amber"] if self._sim_busy else self.colors["green"]
+        self.lbl_arm_state.config(text=f"{self._arm_stance} · {status}", fg=color)
+        for stance, button in self.stance_buttons.items():
+            button.config(bg=self.colors["accent"] if stance == self._arm_stance else self.colors["card"])
 
     def _set_active_camera(self, preset: str):
         """Set camera preset and highlight active button."""
@@ -782,76 +1086,37 @@ class RoboWarehouseApp:
                 btn.config(bg=self.colors["sidebar"], fg=self.colors["text_muted"])
 
     def _on_vp_press(self, event):
-        self._vp_is_orbiting = True
-        self._vp_drag_start_x = event.x
-        self._vp_drag_start_y = event.y
+        if self._embedded_view and self._vp_drag is None:
+            self._vp_drag = (event.num, event.x_root, event.y_root)
+            self.viewport_label.config(cursor="fleur")
 
     def _on_vp_release(self, event):
-        self._vp_is_orbiting = False
-        self._vp_drag_start_x = None
-        self._vp_drag_start_y = None
+        if self._vp_drag is not None and self._vp_drag[0] == event.num:
+            self._end_vp_drag()
 
-    def _on_vp_orbit(self, event):
-        if not getattr(self, "_vp_is_orbiting", False):
-            return
-        if self._vp_drag_start_x is None or self._vp_drag_start_y is None:
-            self._vp_drag_start_x = event.x
-            self._vp_drag_start_y = event.y
-            return
-        dx = event.x - self._vp_drag_start_x
-        dy = event.y - self._vp_drag_start_y
-        self._vp_drag_start_x = event.x
-        self._vp_drag_start_y = event.y
-
-        # Discard extreme spikes from pointer warping or uncaptured events
-        if abs(dx) > 60 or abs(dy) > 60:
+    def _on_vp_motion(self, event):
+        if self._vp_drag is None:
             return
 
-        # Invert horizontal camera movement as requested for natural orbit navigation
-        d_az = -dx * 0.45
-        d_el = -dy * 0.35
-        self.sim.send_command("ORBIT_CAM", (d_az, d_el))
-
-    def _on_vp_pan_press(self, event):
-        self._vp_is_panning = True
-        self._vp_pan_start_x = event.x
-        self._vp_pan_start_y = event.y
-
-    def _on_vp_pan_release(self, event):
-        self._vp_is_panning = False
-        self._vp_pan_start_x = None
-        self._vp_pan_start_y = None
-
-    def _on_vp_pan(self, event):
-        if not getattr(self, "_vp_is_panning", False):
-            return
-        if self._vp_pan_start_x is None or self._vp_pan_start_y is None:
-            self._vp_pan_start_x = event.x
-            self._vp_pan_start_y = event.y
-            return
-        dx = event.x - self._vp_pan_start_x
-        dy = event.y - self._vp_pan_start_y
-        self._vp_pan_start_x = event.x
-        self._vp_pan_start_y = event.y
-
-        if abs(dx) > 60 or abs(dy) > 60:
-            return
-
-        d_x = -dx * 0.003
-        d_y = dy * 0.003
-        self.sim.send_command("PAN_CAM", (d_x, d_y))
+        # Tk delivers the drag to this widget until the button is released.
+        # Screen coordinates keep the delta consistent if the pane resizes.
+        button, previous_x, previous_y = self._vp_drag
+        dx, dy = event.x_root - previous_x, event.y_root - previous_y
+        self._vp_drag = (button, event.x_root, event.y_root)
+        if button == 1:
+            self.sim.send_command("ORBIT_CAM", (-dx * 0.45, -dy * 0.35))
+        else:
+            self.sim.send_command("PAN_CAM", (-dx * 0.003, dy * 0.003))
 
     def _on_vp_zoom(self, event):
-        d_dist = -0.15 if event.delta > 0 else 0.15
-        self.sim.send_command("ZOOM_CAM", d_dist)
+        if self._embedded_view:
+            d_dist = -0.15 if event.delta > 0 else 0.15
+            self.sim.send_command("ZOOM_CAM", d_dist)
 
-    def _on_vp_leave(self, event):
-        self._vp_is_orbiting = False
-        self._vp_is_panning = False
-        self._vp_drag_start_x = None
-        self._vp_drag_start_y = None
-        self._vp_pan_start_x = None
-        self._vp_pan_start_y = None
+    def _end_vp_drag(self):
+        if self._vp_drag is not None:
+            self._vp_drag = None
+            self.viewport_label.config(cursor="arrow")
 
     def _toggle_view_mode(self):
         """Toggle between unified embedded 3D viewport and floating native GLFW window."""
@@ -859,16 +1124,20 @@ class RoboWarehouseApp:
 
     def _on_view_mode_changed(self, is_embedded: bool):
         """Update UI styling when switching between embedded and pop-out view modes."""
+        self._embedded_view = is_embedded
+        self._end_vp_drag()
         if is_embedded:
-            self.btn_view_mode.config(text="🗖 Pop Out 3D", bg=self.colors["card"], fg=self.colors["text"])
-            self.lbl_fps.config(text="● 60 FPS (RTX 2050)", bg=self.colors["green_bg"], fg=self.colors["green"])
-            self.viewport_label.config(text="")
+            self.btn_view_mode.config(text="Pop out 3D", bg=self.colors["card"], fg=self.colors["text"])
+            self.lbl_fps.config(text="Embedded view", bg=self.colors["sidebar"], fg=self.colors["text_muted"])
+            self.viewport_label.config(text="Loading 3D view…")
+            self._fps_count = 0
+            self._fps_last_time = time.monotonic()
         else:
-            self.btn_view_mode.config(text="🗕 Embed 3D", bg="#1e293b", fg=self.colors["accent_light"])
-            self.lbl_fps.config(text="● POPPED OUT (GLFW)", bg="#1e293b", fg=self.colors["accent_light"])
+            self.btn_view_mode.config(text="Embed 3D", bg=self.colors["accent_bg"], fg=self.colors["accent_light"])
+            self.lbl_fps.config(text="Separate window", bg=self.colors["accent_bg"], fg=self.colors["accent_light"])
             self.viewport_label.config(
                 image="",
-                text="3D SIMULATION IS RUNNING IN POP-OUT WINDOW (GLFW OpenGL)\n\nClick '🗕 Embed 3D' to dock back into unified workspace."
+                text="MuJoCo is open in a separate window."
             )
 
     # -----------------------------------------------------------------------
@@ -884,23 +1153,23 @@ class RoboWarehouseApp:
         card_score = tk.Frame(hud_frame, bg=self.colors["card"], padx=14, pady=10,
                               highlightbackground=self.colors["card_border"], highlightthickness=1)
         card_score.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=4)
-        tk.Label(card_score, text="TOTAL FULFILLMENT SCORE", font=("Segoe UI", 8, "bold"),
+        tk.Label(card_score, text="Fulfillment score", font=("Segoe UI", 9, "bold"),
                  bg=self.colors["card"], fg=self.colors["text_muted"]).pack(anchor=tk.W)
         self.lbl_score_val = tk.Label(card_score, text="0", font=("Segoe UI", 18, "bold"),
-                                      bg=self.colors["card"], fg=self.colors["amber"])
+                                      bg=self.colors["card"], fg=self.colors["text"])
         self.lbl_score_val.pack(anchor=tk.W)
         self.lbl_combo_badge = tk.Label(card_score, text="Multiplier: 1x (Standard)", font=("Segoe UI", 8),
-                                        bg=self.colors["card"], fg=self.colors["accent_light"])
+                                        bg=self.colors["card"], fg=self.colors["text_muted"])
         self.lbl_combo_badge.pack(anchor=tk.W)
 
         # 2. Completed Orders Card
         card_orders = tk.Frame(hud_frame, bg=self.colors["card"], padx=14, pady=10,
                                highlightbackground=self.colors["card_border"], highlightthickness=1)
         card_orders.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=4)
-        tk.Label(card_orders, text="ORDERS DISPATCHED", font=("Segoe UI", 8, "bold"),
+        tk.Label(card_orders, text="Orders dispatched", font=("Segoe UI", 9, "bold"),
                  bg=self.colors["card"], fg=self.colors["text_muted"]).pack(anchor=tk.W)
-        self.lbl_orders_val = tk.Label(card_orders, text="0 / 6", font=("Segoe UI", 18, "bold"),
-                                       bg=self.colors["card"], fg=self.colors["green"])
+        self.lbl_orders_val = tk.Label(card_orders, text=f"0 / {len(self.current_layout.get('boxes', []))}", font=("Segoe UI", 18, "bold"),
+                                       bg=self.colors["card"], fg=self.colors["text"])
         self.lbl_orders_val.pack(anchor=tk.W)
         self.order_pbar = ttk.Progressbar(card_orders, orient=tk.HORIZONTAL, length=120, mode="determinate")
         self.order_pbar["maximum"] = 6
@@ -911,47 +1180,48 @@ class RoboWarehouseApp:
         card_motion = tk.Frame(hud_frame, bg=self.colors["card"], padx=14, pady=10,
                                highlightbackground=self.colors["card_border"], highlightthickness=1)
         card_motion.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=4)
-        tk.Label(card_motion, text="MOTION QUALITY RATING", font=("Segoe UI", 8, "bold"),
+        tk.Label(card_motion, text="Motion quality", font=("Segoe UI", 9, "bold"),
                  bg=self.colors["card"], fg=self.colors["text_muted"]).pack(anchor=tk.W)
-        tk.Label(card_motion, text="A+ Minimum-Jerk", font=("Segoe UI", 15, "bold"),
+        tk.Label(card_motion, text="A+ Minimum jerk", font=("Segoe UI", 11, "bold"),
                  bg=self.colors["card"], fg=self.colors["accent_light"]).pack(anchor=tk.W)
-        tk.Label(card_motion, text="Quintic Spline S-Curve", font=("Segoe UI", 8),
+        tk.Label(card_motion, text="Quintic spline", font=("Segoe UI", 8),
                  bg=self.colors["card"], fg=self.colors["text_dim"]).pack(anchor=tk.W)
 
         # 4. Workcell Status Card
         card_status = tk.Frame(hud_frame, bg=self.colors["card"], padx=14, pady=10,
                                highlightbackground=self.colors["card_border"], highlightthickness=1)
         card_status.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=4)
-        tk.Label(card_status, text="DIGITAL TWIN STATUS", font=("Segoe UI", 8, "bold"),
+        tk.Label(card_status, text="Workcell status", font=("Segoe UI", 9, "bold"),
                  bg=self.colors["card"], fg=self.colors["text_muted"]).pack(anchor=tk.W)
-        self.lbl_cell_status = tk.Label(card_status, text="100% OPERATIONAL", font=("Segoe UI", 15, "bold"),
+        self.lbl_cell_status = tk.Label(card_status, text="Operational", font=("Segoe UI", 11, "bold"),
                                         bg=self.colors["card"], fg=self.colors["green"])
         self.lbl_cell_status.pack(anchor=tk.W)
-        tk.Label(card_status, text="Franka FCI Bridge Ready", font=("Segoe UI", 8),
+        tk.Label(card_status, text=ARM_MODEL, font=("Segoe UI", 8),
                  bg=self.colors["card"], fg=self.colors["text_dim"]).pack(anchor=tk.W)
 
         # Center: Order Selection Catalog Cards
         catalog_header = tk.Frame(self.tab_game, bg=self.colors["bg"])
         catalog_header.pack(fill=tk.X, padx=14, pady=(10, 4))
 
-        tk.Label(catalog_header, text="CUSTOMER ORDERS ON INDUSTRIAL SHELF (SELECT BOX TO DISPATCH):",
-                 font=("Segoe UI", 10, "bold"), bg=self.colors["bg"], fg=self.colors["text"]).pack(side=tk.LEFT)
+        tk.Label(catalog_header, text="Customer orders",
+                 font=("Segoe UI", 11, "bold"), bg=self.colors["bg"], fg=self.colors["text"]).pack(side=tk.LEFT)
 
         # Quick Actions
         actions_bar = tk.Frame(catalog_header, bg=self.colors["bg"])
         actions_bar.pack(side=tk.RIGHT)
 
-        btn_all = tk.Button(actions_bar, text="⚡ Fulfill All Orders", font=("Segoe UI", 9, "bold"),
-                            bg=self.colors["purple"], fg="#ffffff", relief=tk.FLAT, padx=12, pady=4,
-                            activebackground=self.colors["purple_hover"], cursor="hand2", command=self._on_fulfill_all)
+        btn_all = tk.Button(actions_bar, text="Fulfill all orders", font=("Segoe UI", 9, "bold"),
+                            bg=self.colors["accent"], fg="#ffffff", relief=tk.FLAT, padx=12, pady=4,
+                            activebackground=self.colors["accent_hover"], activeforeground="#ffffff",
+                            cursor="hand2", command=self._on_fulfill_all)
         btn_all.pack(side=tk.LEFT, padx=3)
 
-        btn_rand = tk.Button(actions_bar, text="🎲 Pick Random", font=("Segoe UI", 9),
+        btn_rand = tk.Button(actions_bar, text="Pick random", font=("Segoe UI", 9),
                              bg=self.colors["card"], fg=self.colors["text"], relief=tk.FLAT, padx=10, pady=4,
                              activebackground=self.colors["card_border"], cursor="hand2", command=self._on_pick_random)
         btn_rand.pack(side=tk.LEFT, padx=3)
 
-        btn_reset = tk.Button(actions_bar, text="🔄 Restock Shelves", font=("Segoe UI", 9),
+        btn_reset = tk.Button(actions_bar, text="Restock shelves", font=("Segoe UI", 9),
                               bg=self.colors["card"], fg=self.colors["text"], relief=tk.FLAT, padx=10, pady=4,
                               activebackground=self.colors["card_border"], cursor="hand2", command=self._on_restock_shelf)
         btn_reset.pack(side=tk.LEFT, padx=3)
@@ -968,7 +1238,7 @@ class RoboWarehouseApp:
         log_head = tk.Frame(log_frame, bg=self.colors["card"])
         log_head.pack(fill=tk.X)
 
-        tk.Label(log_head, text="DISPATCH ACTIVITY & ROBOT EXECUTION LOG:", font=("Segoe UI", 8, "bold"),
+        tk.Label(log_head, text="Activity log", font=("Segoe UI", 9, "bold"),
                  bg=self.colors["card"], fg=self.colors["text_muted"]).pack(side=tk.LEFT)
 
         btn_clear_log = tk.Button(log_head, text="Clear Log", font=("Segoe UI", 7),
@@ -976,8 +1246,9 @@ class RoboWarehouseApp:
                                   relief=tk.FLAT, padx=6, pady=1, cursor="hand2", command=self._clear_log)
         btn_clear_log.pack(side=tk.RIGHT)
 
-        self.txt_log = tk.Text(log_frame, height=4, bg=self.colors["sidebar"], fg=self.colors["text"],
-                               font=("Consolas", 8), relief=tk.FLAT, wrap=tk.WORD)
+        self.txt_log = tk.Text(log_frame, height=4, bg=self.colors["inset"], fg=self.colors["text_muted"],
+                               font=("Consolas", 8), relief=tk.FLAT, wrap=tk.WORD, padx=8, pady=5,
+                               insertbackground=self.colors["text"], selectbackground=self.colors["accent"])
         self.txt_log.pack(fill=tk.BOTH, expand=True, pady=(4, 0))
         self._log_event("RoboWarehouse Game Engine initialized.")
 
@@ -987,11 +1258,21 @@ class RoboWarehouseApp:
             self.txt_log.delete("1.0", tk.END)
 
     def _render_box_cards(self, boxes: List[Dict]):
-        """Render the 6 box order cards dynamically with rich industrial styling."""
+        """Render inventory cards and derive fulfillment progress from their status."""
+        delivered = sum(bool(box.get("on_conveyor")) for box in boxes)
+        suffix = " [ALL DELIVERED]" if boxes and delivered == len(boxes) else ""
+        self.lbl_orders_val.config(text=f"{delivered} / {len(boxes)}{suffix}")
         for widget in self.cards_container.winfo_children():
             widget.destroy()
         self.box_widgets.clear()
         self.box_data = boxes
+        self._update_shelf_objects(boxes)
+        available = [box["sku"] for box in boxes if not box.get("on_conveyor") and not box.get("held")]
+        self.manual_box_picker.config(values=available)
+        if self.manual_box_picker.get() not in available:
+            self.manual_box_picker.set(available[0] if available else "")
+        can_align = self._sim_ready and not self._sim_busy and bool(available)
+        self.btn_align_box.config(state=tk.NORMAL if can_align else tk.DISABLED)
 
         # 3 columns, 2 rows
         for idx, box in enumerate(boxes):
@@ -1009,9 +1290,9 @@ class RoboWarehouseApp:
             top_bar.pack(fill=tk.X)
 
             cat_info = [
-                ("⚡ ELECTRONICS", "#0284c7", "#e0f2fe"),
-                ("🔧 PRECISION TOOLS", "#059669", "#d1fae5"),
-                ("📦 PACK & FASTENERS", "#7c3aed", "#ede9fe")
+                ("Electronics", self.colors["accent_light"], self.colors["accent_bg"]),
+                ("Precision tools", self.colors["green"], self.colors["green_bg"]),
+                ("Pack & fasteners", self.colors["amber"], self.colors["amber_bg"]),
             ]
             cat_tag, cat_color, cat_bg = cat_info[box.get("category", 0) % len(cat_info)]
 
@@ -1025,27 +1306,35 @@ class RoboWarehouseApp:
                 status_bg = self.colors["green_bg"]
                 status_fg = self.colors["green"]
                 btn_state = tk.DISABLED
-                btn_text = "✓ DELIVERED TO OUTFEED"
+                btn_text = "Delivered to outfeed"
                 btn_bg = self.colors["sidebar"]
                 btn_fg = self.colors["text_dim"]
+            elif box.get("held"):
+                status_text = "IN GRIPPER"
+                status_bg = self.colors["amber_bg"]
+                status_fg = self.colors["amber"]
+                btn_state = tk.NORMAL
+                btn_text = "Place on conveyor"
+                btn_bg = self.colors["accent"]
+                btn_fg = "#ffffff"
             elif box.get("on_ground"):
                 status_text = "FLOOR RETRIEVAL"
-                status_bg = self.colors["red_bg"]
-                status_fg = "#fca5a5"
+                status_bg = self.colors["amber_bg"]
+                status_fg = self.colors["amber"]
                 btn_state = tk.NORMAL
-                btn_text = "⚠️ RETRIEVE FROM FLOOR"
+                btn_text = "Retrieve from floor"
                 btn_bg = self.colors["amber"]
-                btn_fg = "#ffffff"
+                btn_fg = self.colors["inset"]
             else:
                 status_text = "ON SHELF"
-                status_bg = "#1e293b"
-                status_fg = self.colors["accent_light"]
+                status_bg = self.colors["sidebar"]
+                status_fg = self.colors["text_muted"]
                 btn_state = tk.NORMAL
-                btn_text = "📦 PICK & DISPATCH"
+                btn_text = "Pick & dispatch"
                 btn_bg = self.colors["accent"]
                 btn_fg = "#ffffff"
 
-            badge = tk.Label(top_bar, text=f" {status_text} ", font=("Segoe UI", 8, "bold"),
+            badge = tk.Label(top_bar, text=status_text.capitalize(), font=("Segoe UI", 8),
                              bg=status_bg, fg=status_fg, padx=4, pady=1)
             badge.pack(side=tk.RIGHT)
 
@@ -1063,8 +1352,9 @@ class RoboWarehouseApp:
 
             # Coordinates / Storage Bay
             pos = box.get("position", [0, 0, 0])
-            loc_label = "Floor Retrieval" if box.get("on_ground") else ("Conveyor Belt" if box.get("on_conveyor") else "Shelf Rack")
-            loc_text = f"Location: {loc_label} [{pos[0]:.2f}, {pos[1]:.2f}, {pos[2]:.2f}] m"
+            loc_label = {"DISPATCHED": "Conveyor belt", "IN GRIPPER": "Gripper",
+                         "FLOOR RETRIEVAL": "Floor", "ON SHELF": "Shelf rack"}[status_text]
+            loc_text = f"{loc_label} · ({pos[0]:.2f}, {pos[1]:.2f}, {pos[2]:.2f}) m"
             loc_lbl = tk.Label(card, text=loc_text, font=("Segoe UI", 8),
                                bg=self.colors["card"], fg=self.colors["text_muted"], anchor=tk.W)
             loc_lbl.pack(fill=tk.X, pady=(0, 8))
@@ -1072,8 +1362,8 @@ class RoboWarehouseApp:
             # Pick Button
             btn_pick = tk.Button(card, text=btn_text, font=("Segoe UI", 9, "bold"),
                                  bg=btn_bg, fg=btn_fg, relief=tk.FLAT, pady=6,
-                                 activebackground=self.colors["accent_hover"],
-                                 activeforeground="#ffffff",
+                                 activebackground="#F4D19F" if box.get("on_ground") else self.colors["accent_hover"],
+                                 activeforeground=btn_fg,
                                  cursor="hand2" if btn_state == tk.NORMAL else "arrow",
                                  state=btn_state,
                                  command=lambda b_id=box["body_id"]: self._on_pick_box(b_id))
@@ -1112,15 +1402,15 @@ class RoboWarehouseApp:
     # -----------------------------------------------------------------------
     def _build_builder_tab(self):
         """Construct the Interactive 2D drag-and-drop factory floor layout editor."""
-        left_panel = tk.Frame(self.tab_builder, bg=self.colors["sidebar"], width=330, padx=14, pady=10)
+        left_panel = tk.Frame(self.tab_builder, bg=self.colors["sidebar"], width=330, padx=14, pady=8)
         left_panel.pack(side=tk.LEFT, fill=tk.Y, padx=(10, 6), pady=10)
 
         # Header Title
-        tk.Label(left_panel, text="📐 WORKCELL TOPOLOGY & CAD", font=("Segoe UI", 10, "bold"),
-                 bg=self.colors["sidebar"], fg=self.colors["accent_light"]).pack(anchor=tk.W, pady=(0, 2))
+        tk.Label(left_panel, text="Workcell layout", font=("Segoe UI", 11, "bold"),
+                 bg=self.colors["sidebar"], fg=self.colors["text"]).pack(anchor=tk.W, pady=(0, 2))
 
         tk.Label(left_panel,
-                 text="Drag elements on the floorplan to reposition. Dynamic kinematics envelopes verify Franka reach in real time.",
+                 text="Drag elements on the floorplan to reposition them and check the arm's nominal reach.",
                  font=("Segoe UI", 8), bg=self.colors["sidebar"], fg=self.colors["text_muted"],
                  wraplength=290, justify=tk.LEFT).pack(anchor=tk.W, pady=(0, 8))
 
@@ -1129,7 +1419,7 @@ class RoboWarehouseApp:
                                highlightbackground=self.colors["card_border"], highlightthickness=1)
         preset_card.pack(fill=tk.X, pady=(0, 8))
 
-        tk.Label(preset_card, text="CELL TOPOLOGY PRESETS:", font=("Segoe UI", 7, "bold"),
+        tk.Label(preset_card, text="Layout presets", font=("Segoe UI", 8, "bold"),
                  bg=self.colors["card"], fg=self.colors["text_dim"]).pack(anchor=tk.W, pady=(0, 4))
 
         preset_box = tk.Frame(preset_card, bg=self.colors["card"])
@@ -1158,24 +1448,24 @@ class RoboWarehouseApp:
         sliders_box.pack(fill=tk.X, pady=(0, 6))
 
         # Robot Arm Base X, Y
-        tk.Label(sliders_box, text="🤖 ROBOT ARM BASE (X, Y):", font=("Segoe UI", 8, "bold"),
-                 bg=self.colors["sidebar"], fg=self.colors["accent_light"]).pack(anchor=tk.W, pady=(3, 1))
+        tk.Label(sliders_box, text="Arm base (X, Y)", font=("Segoe UI", 9, "bold"),
+                 bg=self.colors["sidebar"], fg=self.colors["text"]).pack(anchor=tk.W, pady=(3, 1))
 
         arm_pos = self.current_layout.get("arm", {}).get("base_position", [0.70, 0.0, 0.0])
         self.slider_arm_x = self._create_slider(sliders_box, "Arm Base X", 0.1, 1.3, arm_pos[0], self._on_slider_change)
         self.slider_arm_y = self._create_slider(sliders_box, "Arm Base Y", -0.7, 0.7, arm_pos[1], self._on_slider_change)
 
         # Conveyor Belt X, Y
-        tk.Label(sliders_box, text="═ OUTFEED CONVEYOR (X, Y):", font=("Segoe UI", 8, "bold"),
-                 bg=self.colors["sidebar"], fg=self.colors["green"]).pack(anchor=tk.W, pady=(5, 1))
+        tk.Label(sliders_box, text="Outfeed conveyor (X, Y)", font=("Segoe UI", 9, "bold"),
+                 bg=self.colors["sidebar"], fg=self.colors["text"]).pack(anchor=tk.W, pady=(5, 1))
 
         conv_pos = self.current_layout.get("conveyor", {}).get("position", [1.05, 0.0, 0.22])
         self.slider_conv_x = self._create_slider(sliders_box, "Conveyor X", 0.3, 1.6, conv_pos[0], self._on_slider_change)
         self.slider_conv_y = self._create_slider(sliders_box, "Conveyor Y", -0.8, 0.8, conv_pos[1], self._on_slider_change)
 
         # Shelf Controls
-        tk.Label(sliders_box, text="🗄 STORAGE RACKS (X, Y):", font=("Segoe UI", 8, "bold"),
-                 bg=self.colors["sidebar"], fg=self.colors["amber"]).pack(anchor=tk.W, pady=(5, 1))
+        tk.Label(sliders_box, text="Storage racks (X, Y)", font=("Segoe UI", 9, "bold"),
+                 bg=self.colors["sidebar"], fg=self.colors["text"]).pack(anchor=tk.W, pady=(5, 1))
 
         shelves = self.current_layout.get("shelves", [])
         s0_pos = shelves[0]["position"] if len(shelves) > 0 else [0.30, -0.30, 0.30]
@@ -1192,10 +1482,10 @@ class RoboWarehouseApp:
                                 highlightbackground=self.colors["card_border"], highlightthickness=1)
         inspect_card.pack(fill=tk.X, pady=(4, 6))
 
-        tk.Label(inspect_card, text="SELECTED ELEMENT INSPECTOR", font=("Segoe UI", 7, "bold"),
-                 bg=self.colors["card"], fg=self.colors["accent_light"]).pack(anchor=tk.W)
+        tk.Label(inspect_card, text="Selected element", font=("Segoe UI", 8, "bold"),
+                 bg=self.colors["card"], fg=self.colors["text_muted"]).pack(anchor=tk.W)
 
-        self.lbl_inspect_title = tk.Label(inspect_card, text="Franka Panda Cobot Arm",
+        self.lbl_inspect_title = tk.Label(inspect_card, text=ARM_MODEL,
                                           font=("Segoe UI", 9, "bold"), bg=self.colors["card"], fg=self.colors["text"])
         self.lbl_inspect_title.pack(anchor=tk.W, pady=(2, 0))
 
@@ -1218,16 +1508,18 @@ class RoboWarehouseApp:
             btn.pack(side=tk.LEFT, padx=1)
 
         # Action Buttons: Apply & Save
-        btn_apply = tk.Button(left_panel, text="🚀 Apply Layout to 3D Simulation", font=("Segoe UI", 9, "bold"),
-                              bg=self.colors["accent"], fg="#ffffff", relief=tk.FLAT, pady=7,
-                              activebackground=self.colors["accent_hover"], cursor="hand2", command=self._apply_layout_to_sim)
-        btn_apply.pack(fill=tk.X, pady=(4, 2))
+        self.btn_apply_layout = tk.Button(
+            left_panel, text="Apply layout to 3D simulation", font=("Segoe UI", 9, "bold"),
+            bg=self.colors["accent"], fg="#ffffff", relief=tk.FLAT, pady=7, state=tk.DISABLED,
+            activebackground=self.colors["accent_hover"], cursor="hand2", command=self._apply_layout_to_sim,
+        )
+        self.btn_apply_layout.pack(fill=tk.X, pady=(4, 2))
 
-        btn_save = tk.Button(left_panel, text="💾 Save to layout.json", font=("Segoe UI", 8, "bold"),
+        self.btn_save_layout = tk.Button(left_panel, text="Save to layout.json", font=("Segoe UI", 8, "bold"),
                              bg=self.colors["card"], fg=self.colors["text"], relief=tk.FLAT, pady=5,
                              highlightbackground=self.colors["card_border"], highlightthickness=1,
                              activebackground=self.colors["card_hover"], cursor="hand2", command=self._save_layout_to_disk)
-        btn_save.pack(fill=tk.X, pady=2)
+        self.btn_save_layout.pack(fill=tk.X, pady=2)
 
         # Canvas on the Right
         canvas_frame = tk.Frame(self.tab_builder, bg=self.colors["card"],
@@ -1237,22 +1529,23 @@ class RoboWarehouseApp:
         # Canvas Header
         c_head = tk.Frame(canvas_frame, bg=self.colors["card"], padx=12, pady=7)
         c_head.pack(fill=tk.X)
-        tk.Label(c_head, text="TOP-DOWN WORKCELL BLUEPRINT (1m = 220px)",
+        tk.Label(c_head, text="Floor plan",
                  font=("Segoe UI", 9, "bold"), bg=self.colors["card"], fg=self.colors["text"]).pack(side=tk.LEFT)
-        tk.Label(c_head, text="[SCALE 1:4.5 | METRIC CARTESIAN]",
+        tk.Label(c_head, text="220 px/m",
                  font=("Consolas", 8), bg=self.colors["card"], fg=self.colors["text_dim"]).pack(side=tk.LEFT, padx=10)
 
         self.lbl_reach_status = tk.Label(c_head, text="● 100% KINEMATICALLY REACHABLE",
                                          font=("Segoe UI", 9, "bold"), bg=self.colors["card"], fg=self.colors["green"])
         self.lbl_reach_status.pack(side=tk.RIGHT)
 
-        self.canvas = tk.Canvas(canvas_frame, bg="#0a0e14", highlightthickness=0)
+        self.canvas = tk.Canvas(canvas_frame, bg=self.colors["inset"], highlightthickness=0)
         self.canvas.pack(fill=tk.BOTH, expand=True)
 
         # Canvas Mouse Bindings for Drag & Drop
         self.canvas.bind("<ButtonPress-1>", self._on_canvas_press)
         self.canvas.bind("<B1-Motion>", self._on_canvas_drag)
         self.canvas.bind("<ButtonRelease-1>", self._on_canvas_release)
+        self.canvas.bind("<Motion>", self._on_canvas_hover)
         self.canvas.bind("<Configure>", lambda e: self._draw_canvas())
 
         self._draw_canvas()
@@ -1261,7 +1554,7 @@ class RoboWarehouseApp:
     def _create_slider(self, parent, label_text, from_val, to_val, init_val, callback):
         """Helper to create labeled slider with live telemetry coordinate readout."""
         f = tk.Frame(parent, bg=self.colors["sidebar"])
-        f.pack(fill=tk.X, pady=1)
+        f.pack(fill=tk.X)
 
         hdr = tk.Frame(f, bg=self.colors["sidebar"])
         hdr.pack(fill=tk.X)
@@ -1278,13 +1571,13 @@ class RoboWarehouseApp:
             callback()
 
         scale = tk.Scale(f, from_=from_val, to=to_val, resolution=0.02, orient=tk.HORIZONTAL,
-                         bg=self.colors["sidebar"], fg=self.colors["text"],
-                         troughcolor=self.colors["card"], highlightthickness=0,
+                         bg=self.colors["card_hover"], fg=self.colors["text"],
+                         troughcolor=self.colors["inset"], highlightthickness=0,
                          activebackground=self.colors["accent_light"], bd=0,
-                         sliderrelief=tk.FLAT, sliderlength=14,
+                         sliderrelief=tk.FLAT, sliderlength=14, width=9,
                          showvalue=0, command=_on_move)
         scale.set(init_val)
-        scale.pack(fill=tk.X, pady=(1, 2))
+        scale.pack(fill=tk.X, pady=(0, 2))
         return scale
 
     def _sync_sliders_from_layout(self):
@@ -1355,7 +1648,7 @@ class RoboWarehouseApp:
         sel = self.selected_item or "arm"
 
         if sel == "arm":
-            self.lbl_inspect_title.config(text="Franka Emika Panda 7-DOF Cobot")
+            self.lbl_inspect_title.config(text=ARM_MODEL)
             self.lbl_inspect_pos.config(text=f"Base Coordinates: [{arm_base[0]:.2f}m, {arm_base[1]:.2f}m]")
             self.lbl_inspect_reach.config(text="Status: Active Robot Center [0.00m]", fg=self.colors["green"])
 
@@ -1454,20 +1747,20 @@ class RoboWarehouseApp:
         step_minor = int(0.1 * self.canvas_scale)
         if step_minor > 10:
             for x in range(cx % step_minor, w, step_minor):
-                self.canvas.create_line(x, 0, x, h, fill="#121620", width=1)
+                self.canvas.create_line(x, 0, x, h, fill=self.colors["grid"], width=1)
             for y in range(cy % step_minor, h, step_minor):
-                self.canvas.create_line(0, y, w, y, fill="#121620", width=1)
+                self.canvas.create_line(0, y, w, y, fill=self.colors["grid"], width=1)
 
         # Major Grid: every 0.5m (110px) with metric coordinate readouts
         step_major = int(0.5 * self.canvas_scale)
         for x in range(cx % step_major, w, step_major):
-            self.canvas.create_line(x, 0, x, h, fill="#1e2738", width=1)
+            self.canvas.create_line(x, 0, x, h, fill=self.colors["grid_primary"], width=1)
             m_val = (x - cx) / self.canvas_scale
             if abs(m_val) > 0.05:
                 self.canvas.create_text(x, h - 10, text=f"{m_val:+.1f}m", fill="#475569", font=("Consolas", 7))
 
         for y in range(cy % step_major, h, step_major):
-            self.canvas.create_line(0, y, w, y, fill="#1e2738", width=1)
+            self.canvas.create_line(0, y, w, y, fill=self.colors["grid_primary"], width=1)
             m_val = (cy - y) / self.canvas_scale
             if abs(m_val) > 0.05:
                 self.canvas.create_text(18, y, text=f"{m_val:+.1f}m", fill="#475569", font=("Consolas", 7))
@@ -1619,7 +1912,7 @@ class RoboWarehouseApp:
         self.canvas.create_oval(ax - 4, ay - 4, ax + 4, ay + 4,
                                 fill="#38bdf8", outline="", tags=("draggable", "arm"))
 
-        self.canvas.create_text(ax, ay + 34, text=f"FRANKA BASE [{arm_base[0]:.2f}m, {arm_base[1]:.2f}m]",
+        self.canvas.create_text(ax, ay + 34, text=f"ARM BASE [{arm_base[0]:.2f}m, {arm_base[1]:.2f}m]",
                                 fill="#94a3b8", font=("Consolas", 7, "bold"), justify=tk.CENTER, tags=("draggable", "arm"))
 
         # 7. Sleek Blueprint HUD Legend (bottom right)
@@ -1630,7 +1923,7 @@ class RoboWarehouseApp:
             ("📦 SKUs", "#38bdf8"),
             ("⭕ Singularity: 220mm", "#ef4444"),
             ("⭕ Reach: 855mm", "#38bdf8"),
-            ("● Franka Base", "#60a5fa")
+            ("● Arm Base", "#60a5fa")
         ]
         curr_x = leg_x
         for text, col in legend_items:
@@ -1646,33 +1939,32 @@ class RoboWarehouseApp:
         else:
             self.lbl_reach_status.config(text=f"▲ {len(warnings)} ELEMENT(S) OUT OF REACH", fg=self.colors["red"])
 
-    def _on_canvas_press(self, event):
-        """Identify which object is clicked, prioritizing boxes, arm, conveyor, then shelves."""
-        items = self.canvas.find_overlapping(event.x - 6, event.y - 6, event.x + 6, event.y + 6)
-        if not items:
-            self.drag_item = None
-            return
-
-        chosen_tag = None
-        # Check all overlapping canvas items from top-most to bottom-most
+    def _layout_item_at(self, x, y):
+        """Find the uppermost draggable item under the pointer."""
+        if not (0 <= x < self.canvas.winfo_width() and 0 <= y < self.canvas.winfo_height()):
+            return None
+        items = self.canvas.find_overlapping(x - 6, y - 6, x + 6, y + 6)
         for item_id in reversed(items):
-            tags = self.canvas.gettags(item_id)
-            for t in tags:
-                if t.startswith("box_") or t == "arm" or t == "conveyor" or t.startswith("shelf_"):
-                    chosen_tag = t
-                    break
-            if chosen_tag:
-                break
+            for tag in self.canvas.gettags(item_id):
+                if tag in ("arm", "conveyor") or tag.startswith(("box_", "shelf_")):
+                    return tag
+        return None
 
-        if chosen_tag:
-            self.drag_item = chosen_tag
-            self.selected_item = chosen_tag
+    def _on_canvas_hover(self, event):
+        self.drag_item = None
+        cursor = "hand2" if self._layout_item_at(event.x, event.y) else "arrow"
+        if self.canvas.cget("cursor") != cursor:
+            self.canvas.config(cursor=cursor)
+
+    def _on_canvas_press(self, event):
+        self.drag_item = self._layout_item_at(event.x, event.y)
+        if self.drag_item:
+            self.selected_item = self.drag_item
             self.drag_start_x = event.x
             self.drag_start_y = event.y
+            self.canvas.config(cursor="fleur")
             self._update_inspector()
             self._draw_canvas()
-        else:
-            self.drag_item = None
 
     def _on_canvas_drag(self, event):
         """Drag object and update coordinates dynamically with smooth responsive feedback."""
@@ -1734,6 +2026,7 @@ class RoboWarehouseApp:
         self.drag_item = None
         self._update_inspector()
         self._draw_canvas()
+        self._on_canvas_hover(event)
 
     def _apply_preset(self, preset_name: str):
         """Load and apply workcell layout preset."""
@@ -1748,32 +2041,165 @@ class RoboWarehouseApp:
         self._log_event(f"Loaded preset: '{preset_name}'. Click 'Apply to 3D Simulation' to see changes in 3D!")
 
     def _save_layout_to_disk(self):
-        """Save layout to layout.json file."""
-        LayoutManager.save_layout(self.current_layout, "layout.json")
-        messagebox.showinfo("Saved", "Factory workcell layout saved to layout.json successfully!")
-        self._log_event("Workcell layout saved to layout.json.")
+        try:
+            LayoutManager.save_layout(self.current_layout, self.layout_file)
+        except (OSError, ValueError, TypeError) as exc:
+            messagebox.showerror("Save Failed", str(exc), parent=self.root)
+            return
+        messagebox.showinfo("Saved", f"Workcell layout saved to {self.layout_file}.", parent=self.root)
+        self._log_event(f"Workcell layout saved to {self.layout_file}.")
 
     def _apply_layout_to_sim(self):
-        """Send new layout to the running 3D simulation and save to layout.json."""
-        import copy
-        LayoutManager.save_layout(self.current_layout, "layout.json")
+        if not self._sim_ready or self._sim_busy:
+            return
+        self._set_sim_busy(True)
         self.sim.send_command("RELOAD_LAYOUT", copy.deepcopy(self.current_layout))
-        self._log_event("🚀 Applying custom layout to 3D simulation...")
+
+    def _build_objects_tab(self):
+        """Build the controls for choosing the fitted tool and shelf item shapes."""
+        tool_panel = tk.Frame(self.tab_objects, bg=self.colors["card"], padx=14, pady=12,
+                              highlightbackground=self.colors["card_border"], highlightthickness=1)
+        tool_panel.pack(fill=tk.X, padx=12, pady=(12, 8))
+        tool_row = tk.Frame(tool_panel, bg=self.colors["card"])
+        tool_row.pack(fill=tk.X)
+        tk.Label(tool_row, text="Fitted gripper", bg=self.colors["card"], fg=self.colors["text"],
+                 font=("Segoe UI", 11, "bold")).pack(side=tk.LEFT)
+        self.gripper_picker = ttk.Combobox(
+            tool_row, values=[tool.label for tool in GRIPPERS.values()], state=tk.DISABLED, width=18,
+        )
+        self.gripper_picker.set(GRIPPERS[self._gripper_type].label)
+        self.gripper_picker.pack(side=tk.RIGHT)
+        self.gripper_picker.bind("<<ComboboxSelected>>", self._on_gripper_selected)
+        self.lbl_tool_use = tk.Label(tool_panel, text=GRIPPERS[self._gripper_type].description,
+                                     bg=self.colors["card"], fg=self.colors["text_muted"], font=("Segoe UI", 9))
+        self.lbl_tool_use.pack(anchor=tk.W, pady=(6, 0))
+
+        items_panel = tk.Frame(self.tab_objects, bg=self.colors["card"], padx=14, pady=12,
+                               highlightbackground=self.colors["card_border"], highlightthickness=1)
+        items_panel.pack(fill=tk.X, padx=12, pady=(4, 12))
+        tk.Label(items_panel, text="Workcell objects", bg=self.colors["card"], fg=self.colors["text"],
+                 font=("Segoe UI", 11, "bold")).pack(anchor=tk.W)
+        listing = tk.Frame(items_panel, bg=self.colors["card"])
+        listing.pack(fill=tk.X, pady=(8, 10))
+        style = ttk.Style(self.root)
+        style.configure("Shelf.Treeview", background=self.colors["inset"], fieldbackground=self.colors["inset"],
+                        foreground=self.colors["text"], font=("Segoe UI", 9), rowheight=24, borderwidth=0,
+                        bordercolor=self.colors["card_border"], lightcolor=self.colors["card_border"],
+                        darkcolor=self.colors["card_border"])
+        style.configure("Shelf.Treeview.Heading", background=self.colors["sidebar"], foreground=self.colors["text_muted"],
+                        lightcolor=self.colors["sidebar"], darkcolor=self.colors["sidebar"],
+                        bordercolor=self.colors["card_border"], relief=tk.FLAT, padding=(6, 4),
+                        font=("Segoe UI", 9, "bold"))
+        style.map("Shelf.Treeview.Heading", background=[("active", self.colors["card_hover"])])
+        style.map("Shelf.Treeview", background=[("selected", self.colors["accent"])],
+                  foreground=[("selected", "#ffffff")])
+        self.object_table = ttk.Treeview(listing, columns=("sku", "name", "shelf", "shape", "placement"),
+                                         show="headings", selectmode="browse", height=6, style="Shelf.Treeview")
+        for key, title, width in (("sku", "SKU", 72), ("name", "Item", 132), ("shelf", "Rack", 98),
+                                  ("shape", "Shape", 104), ("placement", "Position", 114)):
+            self.object_table.heading(key, text=title, anchor=tk.W)
+            self.object_table.column(key, width=width, minwidth=60, stretch=key in ("name", "shelf"))
+        scrollbar = ttk.Scrollbar(listing, orient=tk.VERTICAL, command=self.object_table.yview)
+        scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+        self.object_table.config(yscrollcommand=scrollbar.set)
+        self.object_table.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.object_table.bind("<<TreeviewSelect>>", self._on_object_selected)
+
+        editor = tk.Frame(items_panel, bg=self.colors["card"])
+        editor.pack(fill=tk.X)
+        tk.Label(editor, text="Shape", bg=self.colors["card"], fg=self.colors["text"],
+                 font=("Segoe UI", 9)).pack(side=tk.LEFT, padx=(0, 8))
+        self.object_shape_picker = ttk.Combobox(editor, values=[shape.label for shape in ITEM_SHAPES.values()],
+                                               width=18, state=tk.DISABLED)
+        self.object_shape_picker.pack(side=tk.LEFT)
+        self.object_shape_picker.bind("<<ComboboxSelected>>", self._update_shape_controls)
+        self.btn_apply_shape = tk.Button(editor, text="Apply shape", state=tk.DISABLED, relief=tk.FLAT,
+                                         bg=self.colors["accent"], fg="#ffffff", padx=12, pady=5,
+                                         font=("Segoe UI", 9, "bold"), command=self._on_apply_shape)
+        self.btn_apply_shape.pack(side=tk.LEFT, padx=8)
+        self.lbl_no_shelf_items = tk.Label(editor, text="", bg=self.colors["card"], fg=self.colors["text_muted"],
+                                           font=("Segoe UI", 9))
+        self.lbl_no_shelf_items.pack(side=tk.RIGHT)
+
+        position_row = tk.Frame(items_panel, bg=self.colors["card"])
+        position_row.pack(fill=tk.X, pady=(8, 0))
+        tk.Label(position_row, text="Position", bg=self.colors["card"], fg=self.colors["text"],
+                 font=("Segoe UI", 9)).pack(side=tk.LEFT, padx=(0, 8))
+        self.object_position_picker = ttk.Combobox(position_row, width=18, state=tk.DISABLED)
+        self.object_position_picker.pack(side=tk.LEFT)
+        self.object_position_picker.bind("<<ComboboxSelected>>", self._update_shape_controls)
+        self.btn_apply_position = tk.Button(position_row, text="Apply position", state=tk.DISABLED,
+                                            relief=tk.FLAT, bg=self.colors["accent"], fg="#ffffff",
+                                            padx=12, pady=5, font=("Segoe UI", 9, "bold"),
+                                            command=self._on_apply_position)
+        self.btn_apply_position.pack(side=tk.LEFT, padx=8)
+
+    def _update_shelf_objects(self, boxes):
+        selected = self.object_table.selection()
+        children = self.object_table.get_children()
+        if children:
+            self.object_table.delete(*children)
+        for box in boxes:
+            if box.get("rack") is not None:
+                label = ITEM_SHAPES[box["shape"]].label
+                self.object_table.insert("", tk.END, iid=box["sku"],
+                                         values=(box["sku"], box["name"], box["rack"], label, box["placement"]))
+        children = self.object_table.get_children()
+        if children:
+            self.object_table.selection_set(selected[0] if selected and selected[0] in children else children[0])
+        self.lbl_no_shelf_items.config(text="" if children else "No objects near a rack")
+        self._on_object_selected()
+
+    def _on_object_selected(self, _event=None):
+        selected = self.object_table.selection()
+        self.object_shape_picker.set(self.object_table.set(selected[0], "shape") if selected else "")
+        item = next((box for box in self.box_data if selected and box["sku"] == selected[0]), {})
+        self.object_position_picker.config(values=item.get("placement_options", ()))
+        self.object_position_picker.set(item.get("placement", ""))
+        self._update_shape_controls()
+
+    def _update_shape_controls(self, _event=None):
+        selected = self.object_table.selection()
+        enabled = self._sim_ready and not self._sim_busy and bool(selected)
+        item = next((box for box in self.box_data if selected and box["sku"] == selected[0]), {})
+        on_shelf = enabled and item.get("shelf") is not None
+        self.object_shape_picker.config(state="readonly" if on_shelf else tk.DISABLED)
+        changed = on_shelf and self.object_shape_picker.get() != self.object_table.set(selected[0], "shape")
+        self.btn_apply_shape.config(state=tk.NORMAL if changed else tk.DISABLED)
+        self.object_position_picker.config(state="readonly" if enabled else tk.DISABLED)
+        moved = (enabled and self.object_position_picker.current() >= 0
+                 and self.object_position_picker.get() != item.get("placement"))
+        self.btn_apply_position.config(state=tk.NORMAL if moved else tk.DISABLED)
+
+    def _on_apply_shape(self):
+        selected = self.object_table.selection()
+        index = self.object_shape_picker.current()
+        if selected and index >= 0 and self._sim_ready and not self._sim_busy:
+            self.btn_save_layout.config(state=tk.DISABLED)
+            self._send_arm_command("SET_OBJECT_SHAPE", (selected[0], tuple(ITEM_SHAPES)[index]))
+
+    def _on_apply_position(self):
+        selected = self.object_table.selection()
+        if selected and self.object_position_picker.current() >= 0 and self._sim_ready and not self._sim_busy:
+            self.btn_save_layout.config(state=tk.DISABLED)
+            self._send_arm_command("SET_OBJECT_POSITION", (
+                selected[0], self.object_position_picker.get(), copy.deepcopy(self.current_layout),
+            ))
 
     # -----------------------------------------------------------------------
-    # TAB 3: Real Robot Deployment
+    # Hardware deployment
     # -----------------------------------------------------------------------
     def _build_hardware_tab(self):
-        """Construct the Real Franka Panda Physical Robot Deployment panel."""
+        """Construct the simulation export and Franka trajectory panel."""
         top_card = tk.Frame(self.tab_hardware, bg=self.colors["card"], padx=18, pady=16,
                             highlightbackground=self.colors["card_border"], highlightthickness=1)
         top_card.pack(fill=tk.X, padx=14, pady=10)
 
-        tk.Label(top_card, text="FRANKA EMIKA PANDA - PHYSICAL HARDWARE BRIDGE",
+        tk.Label(top_card, text="Trajectory export",
                  font=("Segoe UI", 12, "bold"), bg=self.colors["card"], fg=self.colors["accent_light"]).pack(anchor=tk.W)
 
         tk.Label(top_card,
-                 text="Export or stream minimum-jerk trajectories generated by the 3D digital twin directly to a physical Franka Panda arm via Franka Control Interface (FCI) or frankapy at 1000 Hz.",
+                 text="Export the simulated arm's five joint angles as JSON or CSV.",
                  font=("Segoe UI", 9), bg=self.colors["card"], fg=self.colors["text_muted"],
                  wraplength=800, justify=tk.LEFT).pack(anchor=tk.W, pady=(4, 12))
 
@@ -1785,11 +2211,13 @@ class RoboWarehouseApp:
                  bg=self.colors["card"], fg=self.colors["text"]).pack(side=tk.LEFT)
 
         self.entry_ip = tk.Entry(conn_frame, font=("Consolas", 10), bg=self.colors["sidebar"],
-                                 fg=self.colors["text"], insertbackground="#ffffff", width=16)
+                                 fg=self.colors["text"], insertbackground=self.colors["text"], width=16,
+                                 relief=tk.FLAT, highlightthickness=1,
+                                 highlightbackground=self.colors["card_border"], highlightcolor=self.colors["accent_light"])
         self.entry_ip.insert(0, "172.16.0.2")
         self.entry_ip.pack(side=tk.LEFT, padx=10)
 
-        self.lbl_hw_status = tk.Label(conn_frame, text="● STANDBY (Ready for Deployment)",
+        self.lbl_hw_status = tk.Label(conn_frame, text="Standby",
                                       font=("Segoe UI", 9, "bold"), bg=self.colors["card"], fg=self.colors["amber"])
         self.lbl_hw_status.pack(side=tk.LEFT, padx=10)
 
@@ -1797,19 +2225,19 @@ class RoboWarehouseApp:
         btn_box = tk.Frame(top_card, bg=self.colors["card"])
         btn_box.pack(fill=tk.X, pady=(12, 4))
 
-        btn_exp_json = tk.Button(btn_box, text="💾 Export Trajectory (.JSON)", font=("Segoe UI", 9, "bold"),
+        btn_exp_json = tk.Button(btn_box, text="Export JSON", font=("Segoe UI", 9, "bold"),
                                  bg=self.colors["sidebar"], fg=self.colors["text"], relief=tk.FLAT, padx=12, pady=6,
                                  cursor="hand2", activebackground=self.colors["card_border"],
                                  command=self._on_export_trajectory_json)
         btn_exp_json.pack(side=tk.LEFT, padx=4)
 
-        btn_exp_csv = tk.Button(btn_box, text="📊 Export Trajectory (.CSV)", font=("Segoe UI", 9, "bold"),
+        btn_exp_csv = tk.Button(btn_box, text="Export CSV", font=("Segoe UI", 9, "bold"),
                                 bg=self.colors["sidebar"], fg=self.colors["text"], relief=tk.FLAT, padx=12, pady=6,
                                 cursor="hand2", activebackground=self.colors["card_border"],
                                 command=self._on_export_trajectory_csv)
         btn_exp_csv.pack(side=tk.LEFT, padx=4)
 
-        btn_deploy_real = tk.Button(btn_box, text="🚀 Deploy to Physical Arm (FCI)", font=("Segoe UI", 10, "bold"),
+        btn_deploy_real = tk.Button(btn_box, text="Deploy to physical arm (FCI)", font=("Segoe UI", 9, "bold"),
                                     bg=self.colors["accent"], fg="#ffffff", relief=tk.FLAT, padx=16, pady=6,
                                     cursor="hand2", activebackground=self.colors["accent_hover"],
                                     command=self._on_deploy_physical_arm)
@@ -1820,45 +2248,40 @@ class RoboWarehouseApp:
                              highlightbackground=self.colors["card_border"], highlightthickness=1)
         info_card.pack(fill=tk.BOTH, expand=True, padx=14, pady=(0, 10))
 
-        tk.Label(info_card, text="HARDWARE DEPLOYMENT PROTOCOLS & SAFETY CHECKLIST:",
+        tk.Label(info_card, text="Franka deployment",
                  font=("Segoe UI", 10, "bold"), bg=self.colors["card"], fg=self.colors["text"]).pack(anchor=tk.W)
 
-        guide_text = (
-            "1. Physical Connection: Connect an Ethernet cable directly from your host network adapter to the "
-            "Franka Control Box (default subnet 172.16.0.X).\n\n"
-            "2. Franka Desk Activation: Open https://172.16.0.2 in browser, unlock joint brakes, "
-            "and switch the FCI toggle to ACTIVE.\n\n"
-            "3. Safety First: Keep the hardware emergency E-STOP button in hand. The exported trajectories use "
-            "minimum-jerk quintic interpolation bounded to cobot safety speeds with zero velocity and acceleration at start/finish.\n\n"
-            "4. Digital Twin Execution: When deployed, the 3D MuJoCo PBR simulation visualizes the "
-            "arm's synchronized motion in real time while the physical arm carries out the pick-and-place operation."
-        )
+        guide_text = "The Franka driver reads exported_trajectory.json, which requires seven joint angles per waypoint."
         tk.Label(info_card, text=guide_text, font=("Segoe UI", 9),
                  bg=self.colors["card"], fg=self.colors["text_muted"],
                  wraplength=800, justify=tk.LEFT).pack(anchor=tk.W, pady=8)
 
     def _on_export_trajectory_json(self):
         """Export joint waypoints to JSON."""
-        target_path = "exported_trajectory.json"
+        target_path = "simulated_trajectory.json"
         if self.sim.env and hasattr(self.sim.env, "hardware"):
             self.sim.env.hardware.export_trajectory_json(target_path)
             messagebox.showinfo("Export Successful", f"Trajectory exported to: {os.path.abspath(target_path)}")
-            self._log_event(f"Hardware trajectory exported to {target_path}")
+            self._log_event(f"Simulation trajectory exported to {target_path}")
         else:
             messagebox.showwarning("Notice", "Run a pick action first to record trajectory waypoints!")
 
     def _on_export_trajectory_csv(self):
         """Export joint waypoints to CSV."""
-        target_path = "exported_trajectory.csv"
+        target_path = "simulated_trajectory.csv"
         if self.sim.env and hasattr(self.sim.env, "hardware"):
             self.sim.env.hardware.export_trajectory_csv(target_path)
             messagebox.showinfo("Export Successful", f"Trajectory CSV exported to: {os.path.abspath(target_path)}")
-            self._log_event(f"Hardware trajectory CSV exported to {target_path}")
+            self._log_event(f"Simulation trajectory CSV exported to {target_path}")
         else:
             messagebox.showwarning("Notice", "Run a pick action first to record trajectory waypoints!")
 
     def _on_deploy_physical_arm(self):
         """Deploy to physical robot arm."""
+        trajectory = "exported_trajectory.json"
+        if not os.path.isfile(trajectory):
+            messagebox.showerror("Franka Trajectory Missing", f"Place a seven-axis Franka trajectory in {trajectory}.")
+            return
         ip = self.entry_ip.get().strip() or "172.16.0.2"
         confirm = messagebox.askyesno(
             "Confirm Hardware Deployment",
@@ -1866,114 +2289,121 @@ class RoboWarehouseApp:
             "Ensure the physical robot workspace is clear and the E-Stop is ready. Proceed?"
         )
         if confirm:
+            try:
+                subprocess.Popen([sys.executable, "deploy_real_franka.py", "--trajectory", trajectory, "--robot-ip", ip])
+            except OSError as exc:
+                messagebox.showerror("Hardware Driver Failed", str(exc))
+                return
             self._log_event(f"Connecting to physical Franka Panda arm at {ip} via FCI...")
-            def run_hw():
-                os.system(f"python deploy_real_franka.py --robot-ip {ip}")
-            threading.Thread(target=run_hw, daemon=True).start()
             messagebox.showinfo("Hardware Deployment Initiated",
                                 f"Hardware driver launched targeting Franka Panda at {ip}.\n"
                                 "Check terminal logs for real-time FCI communication status.")
 
     # -----------------------------------------------------------------------
-    # TAB 4: Robot Telemetry
+    # Robot telemetry
     # -----------------------------------------------------------------------
     def _build_telemetry_tab(self):
-        """Construct the live robot telemetry monitor."""
-        main_box = tk.Frame(self.tab_telemetry, bg=self.colors["bg"])
-        main_box.pack(fill=tk.BOTH, expand=True, padx=14, pady=10)
+        """Display live tool measurements and each joint's position within its limits."""
+        summary = tk.Frame(self.tab_telemetry, bg=self.colors["bg"])
+        summary.pack(fill=tk.X, padx=12, pady=(12, 6))
+        summary.columnconfigure((0, 1), weight=1, uniform="telemetry")
 
-        # Left Column: Joint Angles Table
-        col_joints = tk.Frame(main_box, bg=self.colors["card"], padx=18, pady=16,
-                              highlightbackground=self.colors["card_border"], highlightthickness=1)
-        col_joints.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 6))
+        for column, (title, attribute) in enumerate((
+            ("Tool tip (X, Y, Z)", "lbl_ee_pos"), ("Gripper", "lbl_gripper"),
+        )):
+            card = tk.Frame(summary, bg=self.colors["card"], padx=12, pady=9,
+                            highlightthickness=1, highlightbackground=self.colors["card_border"])
+            card.grid(row=0, column=column, sticky="nsew", padx=(0, 5) if column == 0 else (5, 0))
+            tk.Label(card, text=title, font=("Segoe UI", 9), bg=self.colors["card"],
+                     fg=self.colors["text_muted"]).pack(anchor=tk.W)
+            value = tk.Label(card, text="?", font=("Consolas", 11, "bold"), bg=self.colors["card"],
+                             fg=self.colors["accent_light"])
+            value.pack(anchor=tk.W, pady=(3, 0))
+            setattr(self, attribute, value)
 
-        tk.Label(col_joints, text="7-DOF COBOT JOINT TELEMETRY", font=("Segoe UI", 11, "bold"),
-                 bg=self.colors["card"], fg=self.colors["accent_light"]).pack(anchor=tk.W, pady=(0, 10))
+        joints = tk.Frame(self.tab_telemetry, bg=self.colors["sidebar"], padx=12, pady=10,
+                          highlightthickness=1, highlightbackground=self.colors["card_border"])
+        joints.pack(fill=tk.X, padx=12, pady=(6, 12))
+        joints.columnconfigure(1, weight=1)
+        for column, title in enumerate(("Joint", "Travel", "Angle", "Limits")):
+            tk.Label(joints, text=title, font=("Segoe UI", 8, "bold"), bg=self.colors["sidebar"],
+                     fg=self.colors["text_muted"]).grid(row=0, column=column, sticky=tk.W, pady=(0, 6))
 
         self.joint_labels = []
         self.joint_bars = []
+        self.joint_limit_labels = []
+        for number, joint in enumerate(ARM_JOINT_NAMES, 1):
+            name = joint.replace("_", " ").capitalize()
+            tk.Label(joints, text=f"J{number}  {name}", font=("Segoe UI", 9), bg=self.colors["sidebar"],
+                     fg=self.colors["text"]).grid(row=number, column=0, sticky=tk.W, pady=5, padx=(0, 10))
+            bar = ttk.Progressbar(joints, mode="determinate", maximum=100, length=90)
+            bar.grid(row=number, column=1, sticky=tk.EW, padx=(0, 10))
 
-        joint_info = [
-            ("q0 Base Yaw", "±166°"),
-            ("q1 Shoulder", "-101° to +101°"),
-            ("q2 Elbow Yaw", "±166°"),
-            ("q3 Elbow Pitch", "-176° to -4°"),
-            ("q4 Wrist Yaw", "±166°"),
-            ("q5 Wrist Pitch", "-1° to +215°"),
-            ("q6 Flange", "±166°")
-        ]
+            angle = tk.Label(joints, text="?", width=8, anchor=tk.W, font=("Consolas", 9, "bold"),
+                             bg=self.colors["sidebar"], fg=self.colors["text"])
+            angle.grid(row=number, column=2, sticky=tk.W)
+            limits = tk.Label(joints, text="?", width=14, anchor=tk.W, font=("Consolas", 8),
+                              bg=self.colors["sidebar"], fg=self.colors["text_muted"])
+            limits.grid(row=number, column=3, sticky=tk.W)
 
-        for i, (name, j_range) in enumerate(joint_info):
-            row = tk.Frame(col_joints, bg=self.colors["card"])
-            row.pack(fill=tk.X, pady=4)
+            self.joint_labels.append(angle)
+            self.joint_bars.append(bar)
+            self.joint_limit_labels.append(limits)
 
-            lbl_name = tk.Label(row, text=f"{name}:", font=("Segoe UI", 9, "bold"),
-                                bg=self.colors["card"], fg=self.colors["text"], width=18, anchor=tk.W)
-            lbl_name.pack(side=tk.LEFT)
+        self._build_manual_grasp_controls()
 
-            pbar = ttk.Progressbar(row, orient=tk.HORIZONTAL, length=180, mode="determinate")
-            pbar["maximum"] = 360
-            pbar["value"] = 180
-            pbar.pack(side=tk.LEFT, padx=8)
+    def _build_manual_grasp_controls(self):
+        panel = tk.Frame(self.tab_telemetry, bg=self.colors["sidebar"], padx=12, pady=10,
+                         highlightthickness=1, highlightbackground=self.colors["card_border"])
+        panel.pack(fill=tk.X, padx=12, pady=(0, 10))
+        heading = tk.Frame(panel, bg=self.colors["sidebar"])
+        heading.pack(fill=tk.X)
+        tk.Label(heading, text="Manual grasp", font=("Segoe UI", 10, "bold"),
+                 bg=self.colors["sidebar"], fg=self.colors["text"]).pack(side=tk.LEFT)
+        self.lbl_grasp = tk.Label(heading, text="Jaws empty", font=("Segoe UI", 8),
+                                  bg=self.colors["sidebar"], fg=self.colors["text_muted"])
+        self.lbl_grasp.pack(side=tk.RIGHT)
 
-            lbl_val = tk.Label(row, text="0.00 rad (0.0°)", font=("Consolas", 9),
-                               bg=self.colors["card"], fg=self.colors["text_muted"], width=18, anchor=tk.W)
-            lbl_val.pack(side=tk.LEFT)
+        alignment = tk.Frame(panel, bg=self.colors["sidebar"])
+        alignment.pack(fill=tk.X, pady=(6, 8))
+        self.manual_box_picker = ttk.Combobox(alignment, state="readonly", width=12)
+        self.manual_box_picker.pack(side=tk.LEFT)
+        self.btn_align_box = tk.Button(
+            alignment, text="Align open jaws", state=tk.DISABLED, relief=tk.FLAT, padx=8, pady=3,
+            bg=self.colors["card"], fg=self.colors["text"], font=("Segoe UI", 8),
+            command=lambda: self._send_arm_command("ALIGN_BOX", self.manual_box_picker.get()),
+        )
+        self.btn_align_box.pack(side=tk.LEFT, padx=(6, 0))
+        jog_row = tk.Frame(panel, bg=self.colors["sidebar"])
+        jog_row.pack(fill=tk.X)
+        tk.Label(jog_row, text="Jog tool 20 mm", font=("Segoe UI", 8), bg=self.colors["sidebar"],
+                 fg=self.colors["text_muted"]).pack(side=tk.LEFT, padx=(0, 8))
+        self.jog_buttons = []
+        for axis, name in enumerate(("X", "Y", "Z")):
+            for sign in (-1, 1):
+                delta = tuple(0.02 * sign if i == axis else 0.0 for i in range(3))
+                button = tk.Button(
+                    jog_row, text=f"{'−' if sign < 0 else '+'}{name}", state=tk.DISABLED, relief=tk.FLAT,
+                    padx=6, pady=3, bg=self.colors["card"], fg=self.colors["text"], font=("Consolas", 9),
+                    command=lambda step=delta: self._send_arm_command("JOG_TOOL", step),
+                )
+                button.pack(side=tk.LEFT, padx=2)
+                self.jog_buttons.append(button)
 
-            lbl_range = tk.Label(row, text=f"[{j_range}]", font=("Segoe UI", 7),
-                                 bg=self.colors["card"], fg=self.colors["text_dim"])
-            lbl_range.pack(side=tk.LEFT, padx=4)
-
-            self.joint_labels.append(lbl_val)
-            self.joint_bars.append(pbar)
-
-        # Right Column: End-Effector & Gripper Diagnostics
-        col_diag = tk.Frame(main_box, bg=self.colors["card"], padx=18, pady=16,
-                            highlightbackground=self.colors["card_border"], highlightthickness=1)
-        col_diag.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True, padx=(6, 0))
-
-        tk.Label(col_diag, text="CARTESIAN END-EFFECTOR & GRIPPER", font=("Segoe UI", 11, "bold"),
-                 bg=self.colors["card"], fg=self.colors["accent_light"]).pack(anchor=tk.W, pady=(0, 10))
-
-        # Position Card
-        pos_box = tk.Frame(col_diag, bg=self.colors["sidebar"], padx=14, pady=10,
-                           highlightbackground=self.colors["card_border"], highlightthickness=1)
-        pos_box.pack(fill=tk.X, pady=(0, 8))
-
-        tk.Label(pos_box, text="TCP CARTESIAN POSITION (X, Y, Z):", font=("Segoe UI", 8, "bold"),
-                 bg=self.colors["sidebar"], fg=self.colors["text_muted"]).pack(anchor=tk.W)
-        self.lbl_ee_pos = tk.Label(pos_box, text="[0.550, 0.000, 0.350] m",
-                                   font=("Consolas", 13, "bold"), bg=self.colors["sidebar"], fg=self.colors["accent_light"])
-        self.lbl_ee_pos.pack(anchor=tk.W, pady=(2, 0))
-
-        # Gripper Card
-        grip_box = tk.Frame(col_diag, bg=self.colors["sidebar"], padx=14, pady=10,
-                            highlightbackground=self.colors["card_border"], highlightthickness=1)
-        grip_box.pack(fill=tk.X, pady=8)
-
-        tk.Label(grip_box, text="PARALLEL JAW GRIPPER STATUS:", font=("Segoe UI", 8, "bold"),
-                 bg=self.colors["sidebar"], fg=self.colors["text_muted"]).pack(anchor=tk.W)
-        self.lbl_gripper = tk.Label(grip_box, text="Gripper Status: OPEN (40mm width)",
-                                    font=("Consolas", 11, "bold"), bg=self.colors["sidebar"], fg=self.colors["green"])
-        self.lbl_gripper.pack(anchor=tk.W, pady=(2, 0))
-
-        # Safety & Collision Card
-        safety_box = tk.Frame(col_diag, bg=self.colors["sidebar"], padx=14, pady=10,
-                              highlightbackground=self.colors["card_border"], highlightthickness=1)
-        safety_box.pack(fill=tk.X, pady=8)
-
-        tk.Label(safety_box, text="SAFETY & COLLISION MONITOR:", font=("Segoe UI", 8, "bold"),
-                 bg=self.colors["sidebar"], fg=self.colors["text_muted"]).pack(anchor=tk.W)
-        self.lbl_safety = tk.Label(safety_box, text="● NOMINAL - NO ACTIVE COLLISION",
-                                   font=("Segoe UI", 10, "bold"), bg=self.colors["sidebar"], fg=self.colors["green"])
-        self.lbl_safety.pack(anchor=tk.W, pady=(2, 0))
+    def _on_gripper_selected(self, _event):
+        index = self.gripper_picker.current()
+        if index >= 0:
+            self._send_arm_command("SET_GRIPPER_TYPE", tuple(GRIPPERS)[index])
 
     # -----------------------------------------------------------------------
     # Game Logic & Event Handling
     # -----------------------------------------------------------------------
-    def _on_pick_box(self, box_id: int):
+    def _on_pick_box(self, box_id: str):
         """User clicked 'Pick This Box' button."""
-        self._log_event(f"Dispatching cobot to retrieve Box {box_id}...")
+        if not self._sim_ready or self._sim_busy:
+            return
+        self._set_sim_busy(True)
+        self._log_event(f"Dispatching {box_id}…")
         self.sim.send_command("PICK_BOX", box_id)
 
     def _on_fulfill_all(self):
@@ -1983,7 +2413,7 @@ class RoboWarehouseApp:
 
     def _on_pick_random(self):
         """User clicked 'Pick Random'."""
-        available = [b for b in self.box_data if b.get("on_shelf")]
+        available = [b for b in self.box_data if not b.get("on_conveyor")]
         if not available:
             messagebox.showinfo("Shelf Empty", "All boxes have been dispatched! Click 'Restock Shelf' to play again.")
             return
@@ -2016,6 +2446,7 @@ class RoboWarehouseApp:
                 if event == "FRAME":
                     latest_frame = data
                 elif event == "VIEW_MODE_CHANGED":
+                    latest_frame = None
                     self._on_view_mode_changed(data)
                 else:
                     self._handle_sim_event(event, data)
@@ -2025,23 +2456,23 @@ class RoboWarehouseApp:
         if latest_frame is not None and getattr(self, "viewport_label", None) is not None:
             try:
                 if self.viewport_label.winfo_exists():
-                    self.sim_photo = tk.PhotoImage(data=latest_frame, format="PPM")
+                    if self.sim_photo is None:
+                        self.sim_photo = tk.PhotoImage(data=latest_frame, format="PPM")
+                    else:
+                        self.sim_photo.configure(data=latest_frame, format="PPM")
                     self.viewport_label.config(image=self.sim_photo, text="")
-                    self.viewport_label.image = self.sim_photo
 
                     # Rolling FPS calculation and HUD update
                     self._fps_count += 1
-                    now = time.time()
+                    now = time.monotonic()
                     elapsed = now - self._fps_last_time
                     if elapsed >= 0.5:
-                        self._current_fps = self._fps_count / elapsed
+                        fps = round(self._fps_count / elapsed)
                         self._fps_count = 0
                         self._fps_last_time = now
-                        if hasattr(self, "lbl_fps") and self.lbl_fps.winfo_exists():
-                            tag = "RTX 2050" if ("RTX" in self.gpu_name or "NVIDIA" in self.gpu_name) else "GPU"
-                            self.lbl_fps.config(text=f"● {int(round(self._current_fps))} FPS ({tag})", bg="#064e3b", fg="#34d399")
-            except Exception:
-                pass
+                        self.lbl_fps.config(text=f"{fps} FPS", bg=self.colors["green_bg"], fg=self.colors["green"])
+            except tk.TclError as exc:
+                self.lbl_status.config(text=f"3D image could not be displayed: {exc}")
 
         try:
             if self.root.winfo_exists():
@@ -2055,98 +2486,167 @@ class RoboWarehouseApp:
             self.lbl_status.config(text=str(data))
 
         elif event == "GPU_DETECTED":
-            self.gpu_name = str(data)
-            self._log_event(f"Hardware GPU Acceleration: {self.gpu_name}")
-            tag = "NVIDIA RTX 2050" if ("RTX" in self.gpu_name or "NVIDIA" in self.gpu_name) else "GPU"
-            if hasattr(self, "status_pill") and self.status_pill.winfo_exists():
-                self.status_pill.config(text=f"● {tag} ACTIVE", bg="#064e3b", fg="#34d399")
-            if hasattr(self, "engine_pill") and self.engine_pill.winfo_exists():
-                self.engine_pill.config(text=f"⚡ MuJoCo PBR ({tag})", bg="#064e3b", fg="#34d399")
+            self._log_event(f"3D renderer: {data}")
 
         elif event == "SIM_READY":
-            self.status_pill.config(text="● 3D SIMULATION ACTIVE", bg="#064e3b", fg="#34d399")
+            self._sim_ready = True
+            self._set_sim_busy(False)
+            self.status_pill.config(text="Simulation ready", bg=self.colors["green_bg"], fg=self.colors["green"])
             self.lbl_status.config(text="Simulation ready")
             if "boxes" in data:
                 self._render_box_cards(data["boxes"])
             self._draw_canvas()
 
         elif event == "ACTION_START":
-            self.lbl_busy.config(text="[BUSY: MOVING]", fg=self.colors["amber"])
+            self._set_sim_busy(True)
             self.lbl_status.config(text=str(data))
             self._log_event(str(data))
 
+        elif event == "DISPATCH_PROGRESS":
+            self.lbl_status.config(text=data)
+
         elif event == "ACTION_COMPLETE":
-            self.lbl_busy.config(text="[IDLE]", fg=self.colors["green"])
+            self._set_sim_busy(False)
             success = data.get("success", False)
             msg = data.get("message", "")
+            self.lbl_status.config(text=msg)
             self._log_event(f"Action result: {msg}")
 
             if success:
                 self.score += 150 * self.combo
                 self.combo = min(5, self.combo + 1)
-                self.orders_fulfilled += 1
                 self.lbl_score_val.config(text=str(self.score))
-                self.lbl_orders_val.config(text=f"{self.orders_fulfilled} / 6")
 
             if "snapshot" in data and "boxes" in data["snapshot"]:
                 self._render_box_cards(data["snapshot"]["boxes"])
 
         elif event == "ALL_COMPLETE":
-            self.lbl_busy.config(text="[IDLE]", fg=self.colors["green"])
+            self._set_sim_busy(False)
             stats = data.get("stats", {})
-            placed = stats.get("successful_placements", 6)
+            placed = stats["successful_placements"]
+            attempted = stats["total_boxes"]
             self.score += placed * 200
-            self.orders_fulfilled = 6
             self.lbl_score_val.config(text=str(self.score))
-            self.lbl_orders_val.config(text="6 / 6 [ALL DELIVERED]")
-            self._log_event(f"Automated fulfillment complete: {placed} boxes placed successfully!")
+            message = f"Dispatched {placed} of {attempted} remaining boxes." if attempted else "No boxes left to dispatch."
+            self.lbl_status.config(text=message)
+            self._log_event(message)
             if "snapshot" in data and "boxes" in data["snapshot"]:
                 self._render_box_cards(data["snapshot"]["boxes"])
 
         elif event == "RESET_COMPLETE":
-            self.lbl_busy.config(text="[IDLE]", fg=self.colors["green"])
-            self.orders_fulfilled = 0
+            self._set_sim_busy(False)
             self.combo = 1
-            self.lbl_orders_val.config(text="0 / 6")
-            self._log_event("Shelf restocked with full inventory.")
+            self.lbl_status.config(text="Inventory reset to layout positions")
+            self._log_event("Inventory reset to layout positions.")
             if "boxes" in data:
                 self._render_box_cards(data["boxes"])
 
         elif event == "LAYOUT_APPLIED":
-            self.lbl_busy.config(text="[IDLE]", fg=self.colors["green"])
-            self._log_event("New workcell layout successfully applied to 3D world!")
+            self._set_sim_busy(False)
+            self.lbl_status.config(text="Layout applied and saved")
+            self._log_event("Layout applied and saved.")
             if "boxes" in data:
                 self._render_box_cards(data["boxes"])
             self._draw_canvas()
 
+        elif event == "ARM_COMPLETE":
+            self._set_sim_busy(False)
+            self.lbl_status.config(text=data["message"])
+            self._log_event(data["message"])
+            self._render_box_cards(data["snapshot"]["boxes"])
+
+        elif event == "OBJECT_SHAPE_COMPLETE":
+            if data["changed"]:
+                for item in self.current_layout.get("boxes", []):
+                    if item["sku"] == data["sku"]:
+                        LayoutManager.set_item_shape(item, data["shape"])
+                        break
+            self.btn_save_layout.config(state=tk.NORMAL)
+            self._set_sim_busy(False)
+            self.lbl_status.config(text=data["message"])
+            self._log_event(data["message"])
+            self._render_box_cards(data["snapshot"]["boxes"])
+
+        elif event == "OBJECT_POSITION_COMPLETE":
+            if data["position"] is not None:
+                for item in self.current_layout.get("boxes", []):
+                    if item["sku"] == data["sku"]:
+                        item["spawn_position"] = data["position"]
+                        break
+                self._map_boxes_to_shelves()
+                self._update_inspector()
+                self._draw_canvas()
+            self.btn_save_layout.config(state=tk.NORMAL)
+            self._set_sim_busy(False)
+            self.lbl_status.config(text=data["message"])
+            self._log_event(data["message"])
+            self._render_box_cards(data["snapshot"]["boxes"])
+
         elif event == "TELEMETRY":
-            joints = data.get("joints", [])
-            for i, val in enumerate(joints):
-                if i < len(self.joint_labels):
-                    deg = math.degrees(val)
-                    self.joint_labels[i].config(text=f"{val:.2f} rad ({deg:.1f}°)")
-                    # map [-pi, pi] to [0, 360]
-                    norm_val = ((deg + 180.0) % 360.0)
-                    self.joint_bars[i]["value"] = norm_val
+            self._update_telemetry(data)
 
-            ee = data.get("ee_pos", [0, 0, 0])
-            self.lbl_ee_pos.config(text=f"Position [X, Y, Z]: [{ee[0]:.3f}, {ee[1]:.3f}, {ee[2]:.3f}] m")
-            if hasattr(self, "lbl_vp_ee"):
-                self.lbl_vp_ee.config(text=f"EE: [{ee[0]:.2f}, {ee[1]:.2f}, {ee[2]:.2f}] m")
+        elif event == "VIEW_ERROR":
+            self.lbl_fps.config(text="Frame paused", bg=self.colors["red_bg"], fg=self.colors["text"])
+            self.lbl_status.config(text=data)
+            self._log_event(data)
 
-            is_open = data.get("is_open", True)
-            if is_open:
-                self.lbl_gripper.config(text="Gripper Status: OPEN (40mm width)", fg=self.colors["green"])
-                if hasattr(self, "lbl_vp_grip"):
-                    self.lbl_vp_grip.config(text="Gripper: OPEN", fg=self.colors["green"])
-            else:
-                self.lbl_gripper.config(text="Gripper Status: GRASPING (50N force)", fg=self.colors["amber"])
-                if hasattr(self, "lbl_vp_grip"):
-                    self.lbl_vp_grip.config(text="Gripper: GRASPING", fg=self.colors["amber"])
+        elif event == "VIEW_RECOVERED":
+            if not self._sim_busy:
+                self.lbl_status.config(text="3D view restored")
 
         elif event == "ERROR":
+            if not self.sim.running:
+                self._sim_ready = False
+                self.status_pill.config(text="Simulation stopped", bg=self.colors["red_bg"], fg=self.colors["text"])
+                if self.sim_photo is None:
+                    self.viewport_label.config(text="3D view unavailable. See the status bar.")
+            self.btn_save_layout.config(state=tk.NORMAL)
+            self._set_sim_busy(False)
             self.lbl_busy.config(text="[ERROR]", fg=self.colors["red"])
+            self.lbl_status.config(text=str(data))
             self._log_event(f"ERROR: {data}")
+
+    def _update_telemetry(self, data):
+        for i, (angle, (low, high)) in enumerate(zip(data["joints"], data["joint_limits"])):
+            self.joint_labels[i].config(text=f"{math.degrees(angle):+.1f}°")
+            self.joint_limit_labels[i].config(text=f"{math.degrees(low):+.0f}° to {math.degrees(high):+.0f}°")
+            self.joint_bars[i]["value"] = max(0, min(100, 100 * (angle - low) / (high - low)))
+
+        x, y, z = data["ee_pos"]
+        gap = data["jaw_gap_mm"]
+        tool = data["gripper_type"]
+        gripper = GRIPPERS[tool]
+        sku = data.get("held_sku")
+        if tool != self._gripper_type:
+            self._gripper_type = tool
+            close_label, release_label, align_label = gripper.controls
+            self.gripper_picker.set(gripper.label)
+            self.lbl_tool_use.config(text=gripper.description)
+            self.gripper_buttons[0].config(text=close_label)
+            self.gripper_buttons[1].config(text=release_label)
+            self.btn_align_box.config(text=align_label)
+
+        self.lbl_ee_pos.config(text=f"{x:.3f}, {y:.3f}, {z:.3f} m")
+        self.lbl_vp_ee.config(text=f"Tool tip  {x:.2f}, {y:.2f}, {z:.2f} m")
+        if gap is None:
+            enabled = data["gripper_enabled"]
+            if gripper.magnetic:
+                reading = "Magnet holding" if sku else ("Magnet on" if enabled else "Magnet off")
+            elif data["vacuum_kpa"] > 0.1:
+                reading = f"Vacuum −{data['vacuum_kpa']:.0f} kPa"
+            else:
+                reading = "Waiting for seal" if enabled else "Vacuum vented"
+            self.lbl_gripper.config(text=reading)
+            self.lbl_vp_grip.config(text=reading)
+        else:
+            opening = "Claw opening" if gripper.pivoting_fingers else "Jaw gap"
+            self.lbl_gripper.config(text=f"{opening}  {gap:.1f} mm")
+            self.lbl_vp_grip.config(text=f"{opening}  {gap:.0f} mm")
+        self.lbl_grasp.config(text=f"Holding {sku}" if sku else "Gripper empty",
+                              fg=self.colors["green"] if sku else self.colors["text_muted"])
+        if data["stance"] != self._arm_stance:
+            self._arm_stance = data["stance"]
+            self._update_arm_state()
 
     def _on_close(self):
         """Clean shutdown of simulation and UI."""

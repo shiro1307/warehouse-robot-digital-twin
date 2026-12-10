@@ -1,6 +1,6 @@
-# RoboWarehouse Pro - Franka Panda Digital Twin & Studio
+# RoboWarehouse Pro - Workcell Simulation Studio
 
-An industrial-grade robotics workstation and digital twin simulation of an autonomous warehouse fulfillment workcell using Google DeepMind's **MuJoCo** physics and Physically-Based Rendering (PBR) engine, featuring the 7-DOF Franka Emika Panda robotic arm.
+A warehouse fulfillment simulator built with **MuJoCo**, featuring a five-axis arm and interchangeable grippers.
 
 ---
 
@@ -10,10 +10,11 @@ An industrial-grade robotics workstation and digital twin simulation of an auton
 - **Dedicated GPU Acceleration**: Configured for high-performance GPU execution (NVIDIA GeForce RTX) providing smooth 60 FPS viewport rendering.
 - **Physical Contact & Gravity Mechanics**: Full rigid-body contact physics, real cantilever shelving, zero box clipping, and ground recovery mechanics for dropped inventory.
 - **Smooth Minimum-Jerk Cobot Kinematics**: Quintic polynomial S-curve trajectory planning with collision avoidance and bounded joint velocities.
-- **Motorized Outfeed Conveyor**: Real-time conveyor transport delivering fulfilled boxes toward dispatch packaging.
-- **Interactive 2D Workcell Blueprint CAD Studio**: Drag-and-drop floorplan layout editor with real-time Franka kinematic reach verification (max reach 855mm, inner deadzone 220mm).
-- **Physical Robot Deployment (FCI)**: Direct export and deployment of joint trajectories to physical Franka Emika Panda arms via FCI / `frankapy`.
-- **7-DOF Real-Time Telemetry**: Real-time joint angle tracking against physical limits, end-effector coordinates, gripper telemetry, and contact force monitoring.
+- **Motorized Outfeed Conveyor** · Items settle onto the belt before the moving surface carries them to the stationary end section.
+- **Interactive Workcell Layout**: Drag-and-drop floorplan editor with nominal reach indicators.
+- **Trajectory Export**: Export five-axis simulation motion to JSON and CSV. The Franka launcher accepts seven-axis Franka trajectories.
+- **Tools & Objects** · Switch grippers, change object shapes, and choose where objects sit on or below their rack.
+- **Arm & Telemetry** · View live joint angles, joint limits, tool coordinates, and grip status.
 
 ---
 
@@ -50,9 +51,12 @@ python app.py
 This launches the unified desktop studio:
 - **Left Panel (3D Digital Twin Viewport)**: Embedded live 60 FPS MuJoCo PBR simulation with interactive camera controls (Left-Click drag to orbit, Right-Click drag to pan, scroll to zoom) and camera presets (`Isometric`, `Conveyor`, `Front`, `Top`).
 - **Tab 1: Fulfillment Dispatch**: Pick customer order boxes, dispatch to conveyor, track orders, combos, and motion quality metrics.
-- **Tab 2: Workcell CAD & Topology Studio**: Reposition robot, conveyor, and storage racks with 2D drag-and-drop or sliders, and live kinematics envelope verification.
-- **Tab 3: Hardware Deployment (FCI)**: Pre-flight safety checklist, trajectory export (`.JSON` and `.CSV`), and physical robot deployment.
-- **Tab 4: 7-DOF Telemetry**: Joint angle limit bars, Cartesian end-effector coordinates, and live collision status.
+- **Tab 2: Workcell Layout Studio** · Reposition the robot, conveyor, and storage racks with 2D drag-and-drop or sliders.
+- **Tab 3: Tools & Objects** · Fit a gripper, edit shelf shapes, or move an object to the top, middle, bottom, or floor below its rack. Select the object, choose a **Position**, and click **Apply position**. The position appears in the running simulation and is saved to the workcell layout.
+- **Tab 4: Hardware** · Export simulation trajectories or launch a seven-axis Franka trajectory.
+- **Tab 5: Arm & Telemetry** · View joint angles and control manual grasps.
+
+The 48 mm vacuum cup builds a finite pressure difference when its flexible rim seals against a smooth sphere, a flat face, or a cylinder end. The 44 mm magnetic head attracts iron blocks and steel pucks across a short air gap. Venting the cup or switching off the magnet lets gravity release the item. In Ready the upper arm stands vertically and the gripper points straight down. The arm clears the rack before turning and lowers each item close to the paused conveyor. The belt starts gradually and slows each item as it approaches the item ahead or the end of the belt.
 
 ---
 
@@ -67,11 +71,12 @@ python -m warehouse_sim.mujoco_main
 # Pick a specific box directly (1-6) or by SKU
 python -m warehouse_sim.mujoco_main --box 1
 python -m warehouse_sim.mujoco_main --box ELEC-101
+python -m warehouse_sim.mujoco_main --box ELEC-101 --gripper vacuum
 
 # Automated full fulfillment episode
 python -m warehouse_sim.mujoco_main --all
 
-# Export trajectory for real Franka Panda arm
+# Export the simulation trajectory
 python -m warehouse_sim.mujoco_main --box 1 --export-trajectory
 ```
 
@@ -87,14 +92,15 @@ EDI_improved/
 ├── layout.json                 # Workcell layout specification (arm, shelves, conveyor, boxes)
 ├── deploy_real_franka.py       # Physical Franka hardware deployment runner (FCI / frankapy)
 ├── exported_trajectory.json    # Exported joint trajectory data (JSON)
-├── exported_trajectory.csv     # Exported joint trajectory data (CSV)
-├── tests/
-│   └── test_warehouse.py       # Unit and integration test suite (11 tests)
 └── warehouse_sim/
     ├── __init__.py             # Package exports
     ├── app.py                  # RoboWarehouse Studio GUI & embedded 3D viewport
     ├── mujoco_env.py           # MuJoCo PBR simulation engine & kinematics
     ├── mujoco_main.py          # Standalone CLI simulation runner
+    ├── arm_motion.py           # Inverse kinematics and collision-checked paths
+    ├── grippers.py             # Tool geometry and controls
+    ├── face_grip.py            # Vacuum and magnetic grip physics
+    ├── conveyor.py             # Conveyor drive and item spacing
     ├── layout_manager.py       # Workcell layout validation & JSON persistence
     ├── hardware_bridge.py      # Trajectory recorder & physical hardware bridge
     └── config.py               # Geometric dimensions, physics constants & catalog
@@ -104,32 +110,18 @@ EDI_improved/
 
 ## 🦾 Physical Hardware Deployment
 
-Trajectories recorded during simulation can be directly executed on a physical Franka Emika Panda arm via the **Franka Control Interface (FCI)**.
+The simulation exports `simulated_trajectory.json` and `simulated_trajectory.csv` with five joint values per waypoint. The Franka launcher uses a separate seven-axis trajectory, such as `exported_trajectory.json`.
 
 ### 1. Export Trajectories
-From the Studio (Tab 3) or CLI:
+From the Studio's Hardware tab or CLI:
 ```bash
 python -m warehouse_sim.mujoco_main --box 1 --export-trajectory
 ```
 
 ### 2. Execute on Real Robot
-Connect your workstation to the Franka Control Box via Ethernet and run:
+Connect your workstation to the Franka Control Box via Ethernet and provide a seven-axis trajectory:
 ```bash
-# Dry run verification
-python deploy_real_franka.py
-
-# Live deployment to physical arm
-python deploy_real_franka.py --robot-ip 172.16.0.2
-```
-
----
-
-## 🧪 Running Automated Tests
-
-Run the complete 11-test suite covering kinematics, IK reachability, box dispatch, layout persistence, and UI synchronization:
-
-```bash
-python -m unittest tests/test_warehouse.py
+python deploy_real_franka.py --trajectory exported_trajectory.json --robot-ip 172.16.0.2
 ```
 
 ---

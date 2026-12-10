@@ -1,15 +1,14 @@
 """
 MuJoCo Warehouse Fulfillment Simulation Launcher.
 
-Runs the Franka Emika Panda warehouse simulation using Google DeepMind's
-MuJoCo physics and PBR rendering engine.
+Runs the five-axis warehouse arm simulation in MuJoCo.
 
 Usage:
     python -m warehouse_sim.mujoco_main                  # Interactive box selection
     python -m warehouse_sim.mujoco_main --box 1          # Pick box #1
     python -m warehouse_sim.mujoco_main --box ELEC-101   # Pick by SKU
     python -m warehouse_sim.mujoco_main --all            # Automated full episode
-    python -m warehouse_sim.mujoco_main --export-trajectory # Export for real robot arm
+    python -m warehouse_sim.mujoco_main --export-trajectory # Export a simulation trajectory
 """
 
 import sys
@@ -19,7 +18,8 @@ import argparse
 import numpy as np
 
 from warehouse_sim.mujoco_env import MuJoCoWarehouseEnv
-from warehouse_sim.layout_manager import LayoutManager
+from warehouse_sim.grippers import DEFAULT_GRIPPER, GRIPPERS
+from warehouse_sim.layout_manager import GROUND_BOX_HEIGHT, LayoutManager
 from warehouse_sim import config
 
 
@@ -27,7 +27,7 @@ def print_banner():
     """Print ASCII banner for MuJoCo simulation."""
     print("=" * 64)
     print("  ROBOWAREHOUSE - GOOGLE DEEPMIND MUJOCO 3D DIGITAL TWIN")
-    print("  Franka Emika Panda 7-DOF Cobot | Industrial Pallet Racks")
+    print("  Five-axis warehouse arm | Industrial Pallet Racks")
     print("  Photorealistic PBR Rendering & Contact Physics")
     print("=" * 64)
 
@@ -35,13 +35,21 @@ def print_banner():
 def display_inventory(env: MuJoCoWarehouseEnv):
     """Display cardboard box inventory catalog."""
     boxes = env.layout_data.get("boxes", [])
-    print("\n[INVENTORY] Cardboard Boxes on Industrial Shelf:")
+    held = env.get_gripped_sku()
+    print("\n[INVENTORY] Workcell boxes:")
     print(f"  {'#':<4} {'SKU':<10} {'Item Name':<24} {'Status':<16}")
     print("  " + "-" * 56)
     for i, b in enumerate(boxes):
-        status = env.box_status.get(b['sku'], 'ON_SHELF')
-        status_str = "[OK] ON SHELF" if status == "ON_SHELF" else "[>] ON CONVEYOR"
-        print(f"  [{i+1}]  {b['sku']:<10} {b.get('name', 'Box'):<24} {status_str}")
+        sku = b["sku"]
+        if sku == held:
+            status = "IN GRIPPER"
+        elif env.box_status.get(sku) == "DISPATCHED":
+            status = "DISPATCHED"
+        elif env.get_box_position(sku)[2] < GROUND_BOX_HEIGHT:
+            status = "ON FLOOR"
+        else:
+            status = "ON SHELF"
+        print(f"  [{i+1}]  {sku:<10} {b.get('name', 'Box'):<24} {status}")
     print()
 
 
@@ -54,11 +62,13 @@ def run_interactive(env: MuJoCoWarehouseEnv, export_traj: bool = False):
 
     def idle_stepper():
         while running:
-            if not busy_lock.locked():
+            if busy_lock.acquire(blocking=False):
                 try:
                     env.step_simulation(1)
                 except Exception:
                     pass
+                finally:
+                    busy_lock.release()
             time.sleep(1.0 / 60.0)
 
     stepper_thread = threading.Thread(target=idle_stepper, daemon=True)
@@ -66,8 +76,9 @@ def run_interactive(env: MuJoCoWarehouseEnv, export_traj: bool = False):
 
     try:
         while True:
-            display_inventory(env)
-            remaining = [b for b in boxes if env.box_status.get(b['sku']) == "ON_SHELF"]
+            with busy_lock:
+                display_inventory(env)
+                remaining = [b for b in boxes if env.box_status.get(b['sku']) == "ON_SHELF"]
             if not remaining:
                 print("[CONGRATULATIONS] All 6 boxes have been successfully dispatched onto the conveyor belt!")
                 break
@@ -135,19 +146,22 @@ def run_interactive(env: MuJoCoWarehouseEnv, export_traj: bool = False):
         stepper_thread.join(timeout=1.0)
 
     if export_traj:
-        env.hardware.export_trajectory_json("exported_trajectory.json")
-        env.hardware.export_trajectory_csv("exported_trajectory.csv")
-        env.hardware.generate_real_franka_script("deploy_real_franka.py")
-        print("\n[OK] Hardware trajectories exported for real Franka Panda arm.")
+        export_simulation_trajectory(env)
+
+
+def export_simulation_trajectory(env):
+    env.hardware.export_trajectory_json("simulated_trajectory.json")
+    env.hardware.export_trajectory_csv("simulated_trajectory.csv")
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Franka Panda MuJoCo Warehouse Simulation")
+    parser = argparse.ArgumentParser(description="Five-axis MuJoCo warehouse simulation")
     parser.add_argument("--box", type=str, default=None, help="Choose specific box (1-6 or SKU like ELEC-101)")
     parser.add_argument("--all", action="store_true", help="Automated dispatch of all boxes")
     parser.add_argument("--preset", type=str, choices=["standard", "side_conveyor", "compact"], default=None)
     parser.add_argument("--layout", type=str, default="layout.json", help="Path to layout.json")
-    parser.add_argument("--export-trajectory", action="store_true", help="Export joint waypoints for real arm")
+    parser.add_argument("--gripper", choices=tuple(GRIPPERS), default=DEFAULT_GRIPPER, help="Tool fitted to the arm")
+    parser.add_argument("--export-trajectory", action="store_true", help="Export simulated joint waypoints")
     parser.add_argument("--headless", action="store_true", help="Run without 3D GUI window")
     args = parser.parse_args()
 
@@ -159,7 +173,7 @@ def main():
         LayoutManager.save_layout(preset, args.layout)
         print(f"[OK] Applied preset: '{args.preset}'")
 
-    env = MuJoCoWarehouseEnv(gui=not args.headless, layout_file=args.layout)
+    env = MuJoCoWarehouseEnv(gui=not args.headless, layout_file=args.layout, gripper_type=args.gripper)
 
     try:
         if args.all:
@@ -167,9 +181,7 @@ def main():
             stats = env.execute_scripted_episode()
             print(f"[COMPLETE] Placed {stats['successful_placements']}/{stats['total_boxes']} boxes onto conveyor.")
             if args.export_trajectory:
-                env.hardware.export_trajectory_json("exported_trajectory.json")
-                env.hardware.export_trajectory_csv("exported_trajectory.csv")
-                env.hardware.generate_real_franka_script("deploy_real_franka.py")
+                export_simulation_trajectory(env)
             time.sleep(2.0)
         elif args.box:
             # Pick single box
@@ -190,9 +202,7 @@ def main():
             ok, msg = env.pick_box_to_conveyor(target_sku)
             print(f"Result: {msg}")
             if args.export_trajectory:
-                env.hardware.export_trajectory_json("exported_trajectory.json")
-                env.hardware.export_trajectory_csv("exported_trajectory.csv")
-                env.hardware.generate_real_franka_script("deploy_real_franka.py")
+                export_simulation_trajectory(env)
             time.sleep(2.0)
         else:
             run_interactive(env, export_traj=args.export_trajectory)
